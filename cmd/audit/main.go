@@ -117,6 +117,51 @@ func main() {
 		if err := diffSnapshots(*before, *after, *sf, *sb); err != nil {
 			fatal("diff: %v", err)
 		}
+	case "run":
+		fs := flag.NewFlagSet("run", flag.ExitOnError)
+		a := fs.String("a", "", "daemon A base URL")
+		b := fs.String("b", "", "daemon B base URL")
+		folder := fs.String("folder", "", "folder id")
+		dir := fs.String("dir", TestdataDir+"audit-2026-11", "sandbox dir under testdata/")
+		phases := fs.String("phases", "P1,P3,P4,P6", "comma-separated phase list")
+		files := fs.Int("files", 100000, "small files for P1")
+		size := fs.Int64("size", 1024, "bytes per small file")
+		big := fs.Int64("big", 0, "one large file of this many bytes (P1)")
+		out := fs.String("out", "audit-report.json", "report file")
+		_ = fs.Parse(args)
+		if *a == "" || *b == "" || *folder == "" {
+			fatal("run: -a, -b and -folder are required")
+		}
+		if err := guardSandbox(*dir); err != nil {
+			fatal("run: %v", err)
+		}
+		var list []string
+		for _, p := range strings.Split(*phases, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				list = append(list, p)
+			}
+		}
+		if err := runPhases(list, *a, *b, *folder, *dir, *files, *size, *big, *out); err != nil {
+			fatal("run: %v", err)
+		}
+	case "cleanup":
+		fs := flag.NewFlagSet("cleanup", flag.ExitOnError)
+		a := fs.String("a", "", "daemon base URL (the side that owns the corpus)")
+		b := fs.String("b", "", "optional peer, cleaned best-effort")
+		folder := fs.String("folder", "", "folder id")
+		dir := fs.String("dir", TestdataDir+"audit-2026-11", "sandbox dir under testdata/")
+		_ = fs.Parse(args)
+		if *a == "" || *folder == "" {
+			fatal("cleanup: -a and -folder are required")
+		}
+		if err := cleanup(*a, *folder, *dir); err != nil {
+			fatal("cleanup: %v", err)
+		}
+		if *b != "" {
+			if err := cleanup(*b, *folder, *dir); err != nil {
+				fmt.Printf("cleanup on peer (best effort): %v\n", err)
+			}
+		}
 	case "check":
 		fs := flag.NewFlagSet("check", flag.ExitOnError)
 		a := fs.String("a", "", "daemon A base URL, e.g. http://192.168.18.36:55656")
@@ -163,11 +208,16 @@ func usage() {
   audit gen -root DIR [-files N] [-dirs N] [-big N] [-bigsize MiB]
                                   generate a corpus locally (must be under testdata/)
   audit verify -root DIR          count what is on disk (files, bytes)
+  audit run -a URL -b URL -folder ID [-phases P1,P3,P4,P6] [-files N] [-big BYTES]
+                                  run phases; each is preceded by cleanup so it
+                                  can be re-run on its own
+  audit cleanup -a URL [-b URL] -folder ID [-dir testdata/audit-2026-11]
+                                  remove the sandbox subtree
   audit check -a URL -b URL -folder ID [-wait 30m]
                                   wait for both indexes to converge and report
 
-The daemons under test are SANDBOX instances (docs/audit-plan.md): never point
-these at the production folder.
+Everything the audit writes is confined to <folder>/testdata/ (the daemon refuses
+anything else, and so does this tool). See docs/audit-plan.md.
 `)
 	os.Exit(2)
 }
@@ -210,6 +260,9 @@ type folderView struct {
 		PendingFiles  int    `json:"pending_files"`
 		PendingUp     int    `json:"pending_up"`
 		PendingReason string `json:"pending_reason"`
+		BytesUp       int64  `json:"bytes_up"`
+		BytesDown     int64  `json:"bytes_down"`
+		FilesDown     int64  `json:"files_down"`
 		DriftMissing  int    `json:"drift_missing"`
 		DriftUnknown  int    `json:"drift_unknown"`
 		Round         *struct {
