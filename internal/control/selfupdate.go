@@ -86,10 +86,30 @@ func (s *Service) updateTarget() string {
 
 // fetchUpdateManifest downloads and parses the update manifest.
 func (s *Service) fetchUpdateManifest() (*updateManifest, error) {
+	return s.fetchUpdateManifestBust(false)
+}
+
+// fetchUpdateManifestBust reads the manifest, optionally with a cache-busting
+// query. The manifest and the binaries it names are published together, but a
+// CDN edge can serve the OLD manifest beside the NEW bytes (measured: an apply
+// failed three times with the same stale sha, and a forced re-check fixed it).
+// Retrying with identical bytes four times cannot succeed, so a retry has to ask
+// the CDN for a different object.
+func (s *Service) fetchUpdateManifestBust(bust bool) (*updateManifest, error) {
 	if s.UpdateURL == "" {
 		return nil, fmt.Errorf("update_url is not configured")
 	}
-	b, err := fetchURL(s.UpdateURL, 1<<20)
+	url := s.UpdateURL
+	// Only HTTP(S) can be cache-busted; the tests (and a local mirror) use
+	// file:// URLs, where a query string is part of the path.
+	if bust && (strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://")) {
+		sep := "?"
+		if strings.Contains(url, "?") {
+			sep = "&"
+		}
+		url = fmt.Sprintf("%s%st=%d", url, sep, time.Now().UnixNano())
+	}
+	b, err := fetchURL(url, 1<<20)
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +269,7 @@ func (s *Service) StageUpdate() (string, error) {
 		if attempt > 1 {
 			time.Sleep(stageBackoff(attempt))
 		}
-		ver, err := s.stageOnce()
+		ver, err := s.stageOnce(attempt)
 		if err == nil {
 			return ver, nil
 		}
@@ -289,8 +309,8 @@ func stageBackoff(attempt int) time.Duration {
 var errChecksumMismatch = errors.New("checksum mismatch")
 
 // stageOnce is one fetch-manifest + download + verify + stage pass.
-func (s *Service) stageOnce() (string, error) {
-	m, err := s.fetchUpdateManifest()
+func (s *Service) stageOnce(attempt int) (string, error) {
+	m, err := s.fetchUpdateManifestBust(attempt > 1)
 	if err != nil {
 		return "", err
 	}

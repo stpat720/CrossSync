@@ -202,9 +202,16 @@ func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) 
 			}
 		}
 		// Force a scan on A so the new files are published without waiting for
-		// the periodic walk, then let the pair converge.
+		// the periodic walk, then let the pair converge. The target is the OLD
+		// count plus what was just written: waiting for "counts equal" alone
+		// returns immediately (they are equal before anything is indexed) and
+		// declares convergence that has not happened.
 		_ = apiPost(a, "/api/folders/"+folder+"/rescan", "{}", nil)
-		took, err := waitFiles(a, b, folder, 0, 3*time.Hour)
+		want := fa0 + int64(files)
+		if big > 0 {
+			want++
+		}
+		took, err := waitFiles(a, b, folder, want, 3*time.Hour)
 		if err != nil {
 			return fail("%v", err)
 		}
@@ -259,12 +266,18 @@ func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) 
 		// Concurrent edit: both sides modify the same paths from the same base.
 		// A modify on each side advances its own vector, so the two are
 		// concurrent by construction (different seeds => different content).
+		base, _, _, err := counts(a, folder)
+		if err != nil {
+			return fail("%v", err)
+		}
 		if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
 			Kind: "base", Dir: dir + "/conflict", Files: 20, Size: 2048, Seed: 31, StartAt: 950000, Confirm: true,
 		}), nil); err != nil {
 			return fail("seed: %v", err)
 		}
-		if _, err := waitFiles(a, b, folder, 0, 20*time.Minute); err != nil {
+		// Both sides must hold the SAME base before the edit, or the "concurrent"
+		// modify is just one side writing files the other never had.
+		if _, err := waitFiles(a, b, folder, base+20, 30*time.Minute); err != nil {
 			return fail("converge before edit: %v", err)
 		}
 		var wg sync.WaitGroup
@@ -285,12 +298,23 @@ func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) 
 				return fail("modify: %v", err)
 			}
 		}
-		if _, err := waitFiles(a, b, folder, 0, 20*time.Minute); err != nil {
-			return fail("converge after edit: %v", err)
-		}
+		// After a concurrent edit the two sides do NOT converge to equal
+		// content: one version wins and the other becomes a conflict copy. So
+		// poll for the conflict, not for equal counts.
 		var cA, cB []any
-		_ = apiGet(a, "/api/folders/"+folder+"/conflicts", &cA)
-		_ = apiGet(b, "/api/folders/"+folder+"/conflicts", &cB)
+		deadline := time.Now().Add(15 * time.Minute)
+		for {
+			cA, cB = nil, nil
+			_ = apiGet(a, "/api/folders/"+folder+"/conflicts", &cA)
+			_ = apiGet(b, "/api/folders/"+folder+"/conflicts", &cB)
+			if len(cA)+len(cB) > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fail("no conflict copy appeared within 15m after both sides modified the same 20 files: either the edits were serialised or an update was lost")
+			}
+			time.Sleep(3 * time.Second)
+		}
 		res.Measured["conflicts_a"] = len(cA)
 		res.Measured["conflicts_b"] = len(cB)
 		if len(cA)+len(cB) == 0 {
@@ -303,12 +327,16 @@ func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) 
 		if err != nil {
 			return fail("%v", err)
 		}
+		startCount, _, _, err := counts(a, folder)
+		if err != nil {
+			return fail("%v", err)
+		}
 		if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
 			Kind: "base", Dir: dir + "/moves/src", Files: 500, Size: 1024, Seed: 51, Confirm: true,
 		}), nil); err != nil {
 			return fail("seed: %v", err)
 		}
-		if _, err := waitFiles(a, b, folder, 0, 20*time.Minute); err != nil {
+		if _, err := waitFiles(a, b, folder, startCount+500, 30*time.Minute); err != nil {
 			return fail("converge before move: %v", err)
 		}
 		bu0 := bytesUp(a, folder)
@@ -317,7 +345,7 @@ func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) 
 		}), nil); err != nil {
 			return fail("rename: %v", err)
 		}
-		if _, err := waitFiles(a, b, folder, 0, 20*time.Minute); err != nil {
+		if _, err := waitFiles(a, b, folder, startCount+500, 30*time.Minute); err != nil {
 			return fail("converge after move: %v", err)
 		}
 		bu1 := bytesUp(a, folder)
