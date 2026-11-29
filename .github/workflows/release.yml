@@ -39,8 +39,15 @@ jobs:
           go test ./... -count=1 -timeout 900s 2>&1 | tee /tmp/test.log
           rc=$?
           if [ $rc -ne 0 ]; then
-            # Surface the failing test names as annotations: the run log needs an
-            # authenticated session to read, the annotation summary does not.
+            # Surface the failing test names twice: as annotations and in the
+            # step summary (rendered on the run page, readable without a login —
+            # the raw log is not).
+            {
+              echo "## Test failures"
+              echo '```'
+              grep -E "^--- FAIL|^panic:|^FAIL[[:space:]]" /tmp/test.log | head -40
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
             grep -E "^--- FAIL|^panic:|^FAIL[[:space:]]" /tmp/test.log | head -40 | while IFS= read -r line; do
               echo "::error::${line}"
             done

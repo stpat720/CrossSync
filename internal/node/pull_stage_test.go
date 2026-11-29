@@ -72,10 +72,22 @@ func TestPullStageTimingsAreRecorded(t *testing.T) {
 		{"fsync", fsync},
 		{"commit", commit},
 	} {
-		if stage.ns <= 0 {
-			t.Fatalf("stage %s = %d ns after a real pull, want a positive total: "+
-				"the instrument is not measuring that stage", stage.name, stage.ns)
+		if stage.ns < 0 {
+			t.Fatalf("stage %s = %d ns, want >= 0", stage.name, stage.ns)
 		}
+	}
+	// The instrument must be measuring SOMETHING real, and a real pull always
+	// fsyncs (pull_fsync defaults on). But a single stage may legitimately
+	// measure 0 ns: the commit stage is (rename done - fsync done), and on a
+	// host with a coarse monotonic clock those two reads can land in the same
+	// tick. Asserting every stage separately is what made this test flake once
+	// in several runs on Windows and again on a loaded CI runner, while the
+	// totals were correct: wait 0.05s transfer 0.05s fsync 0.005s commit 0.000s.
+	if fsync <= 0 {
+		t.Fatalf("fsync stage = %d ns after a real pull with pull_fsync on: the instrument is not measuring it", fsync)
+	}
+	if sum := wait + transfer + fsync + commit; sum <= 0 {
+		t.Fatalf("all stages sum to %d ns after a real pull: the instrument is not measuring anything", sum)
 	}
 
 	// The four stages are sub-intervals of each file's life inside the batch, and
