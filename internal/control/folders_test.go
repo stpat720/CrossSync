@@ -1,6 +1,7 @@
 package control_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 
 	"crosssync/internal/control"
 	"crosssync/internal/events"
+	"crosssync/internal/node"
 )
 
 func TestAddRemoveFolderPersistsToConfig(t *testing.T) {
@@ -55,7 +57,11 @@ func TestAddRemoveFolderPersistsToConfig(t *testing.T) {
 	deadline := time.Now().Add(60 * time.Second)
 	indexed := false
 	for time.Now().Before(deadline) {
-		if _, err := n.ScanFolder(fs.ID); err != nil {
+		// A background pass may already own the walk slot (the folder ticker
+		// starts one as soon as the folder is added). That is not a failure:
+		// the running pass is doing exactly what this loop wants, and the next
+		// iteration reads the result.
+		if _, err := n.ScanFolder(fs.ID); err != nil && !errors.Is(err, node.ErrScanBusy) {
 			t.Fatal(err)
 		}
 		listed, err := svc.Files(fs.ID)
