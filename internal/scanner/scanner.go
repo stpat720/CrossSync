@@ -124,6 +124,10 @@ type Scanner struct {
 	// so this is how a test proves the configured value reached the goroutines.
 	// Nil in production.
 	workerHook func(n int)
+	// renameListHook, when set, is called just before detectRenames scans the
+	// whole index for vanished entries. A test seam (nil in production) that
+	// proves a scoped pass which observed nothing skips that scan.
+	renameListHook func(scoped bool)
 
 	// settleScans is the stability-gate depth: a changed file is hashed and
 	// offered to peers only after this many consecutive scans observed the
@@ -1097,9 +1101,10 @@ func unsettledKeys(prev, current map[string]index.SettleState) map[mtKey]struct{
 }
 
 // renameListHook is called immediately before detectRenames scans the whole
-// index for vanished entries. Tests use it to prove that a scoped pass which
-// observed nothing does not pay for that scan.
-var renameListHook func(scoped bool)
+// index for vanished entries. Tests set it on their own Scanner to prove that a
+// scoped pass which observed nothing does not pay for that scan. It lives on the
+// instance (not in a package variable) so parallel tests cannot race on it.
+func (s *Scanner) SetRenameListHook(fn func(scoped bool)) { s.renameListHook = fn }
 
 // scopeOnlyExistingFiles reports whether every path a scoped pass was asked to
 // look at is a regular file that is still there. Such a pass cannot be hiding a
@@ -1146,8 +1151,8 @@ func (s *Scanner) detectRenames(changes []Change, seen map[string]bool, claimed 
 	if scoped && len(changes) == 0 && scopeOnlyExistingFiles(s.root, scope) {
 		return changes
 	}
-	if renameListHook != nil {
-		renameListHook(scoped)
+	if s.renameListHook != nil {
+		s.renameListHook(scoped)
 	}
 	// Index of the added-file changes with hashed content, grouped by
 	// content key, so a deleted entry can find a same-content target.

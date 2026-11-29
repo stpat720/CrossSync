@@ -34,7 +34,19 @@ jobs:
       # pending counter that double-counted deletions, a rename that re-wrote every
       # byte locally, and a scanner that indexed FUSE ghost files.
       - name: Test
-        run: go test ./... -count=1 -timeout 900s
+        run: |
+          set -o pipefail
+          go test ./... -count=1 -timeout 900s 2>&1 | tee /tmp/test.log
+          rc=$?
+          if [ $rc -ne 0 ]; then
+            # Surface the failing test names as annotations: the run log needs an
+            # authenticated session to read, the annotation summary does not.
+            grep -E "^--- FAIL|^panic:|^FAIL[[:space:]]" /tmp/test.log | head -40 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            grep -B4 -A15 "^--- FAIL" /tmp/test.log | head -150
+            exit $rc
+          fi
 
       - name: Vet
         run: go vet ./...

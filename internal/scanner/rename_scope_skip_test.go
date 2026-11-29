@@ -29,8 +29,7 @@ func TestScopedPassWithNoChangesSkipsIndexScan(t *testing.T) {
 	}
 
 	var scans atomic.Int64
-	renameListHook = func(scoped bool) { scans.Add(1) }
-	t.Cleanup(func() { renameListHook = nil })
+	s.SetRenameListHook(func(scoped bool) { scans.Add(1) })
 
 	changes, err := s.ScanScope([]string{"a/one.txt"})
 	if err != nil {
@@ -71,8 +70,7 @@ func TestScopedPassOnVanishedFileStillDiscoversDeletion(t *testing.T) {
 	}
 
 	var scans atomic.Int64
-	renameListHook = func(scoped bool) { scans.Add(1) }
-	t.Cleanup(func() { renameListHook = nil })
+	s.SetRenameListHook(func(scoped bool) { scans.Add(1) })
 
 	changes, err := s.ScanScope([]string{"a/one.txt"})
 	if err != nil {
