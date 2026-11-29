@@ -47,7 +47,12 @@ func TestAddRemoveFolderPersistsToConfig(t *testing.T) {
 	// stat has been quiet long enough. Poll for it instead of assuming a scan
 	// count is enough — that assumption is exactly what the window breaks.
 	_ = os.WriteFile(filepath.Join(newRoot, "a.txt"), []byte("x"), 0o644)
-	deadline := time.Now().Add(20 * time.Second)
+	// 60 s, not 20: the gate is a 10 s quiet window plus settle scans, and the
+	// loop re-scans the whole folder each iteration. On a loaded CI runner that
+	// budget was tight enough to fail the test while everything behaved exactly
+	// as designed (measured locally: ~10 s per iteration). This is a polling
+	// deadline, not an assertion about speed.
+	deadline := time.Now().Add(60 * time.Second)
 	indexed := false
 	for time.Now().Before(deadline) {
 		if _, err := n.ScanFolder(fs.ID); err != nil {

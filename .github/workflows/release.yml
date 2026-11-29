@@ -54,6 +54,10 @@ jobs:
               echo '```'
               grep -E "^--- FAIL|^panic:|^FAIL[[:space:]]" /tmp/test.log | head -40
               echo '```'
+              echo '### Context'
+              echo '```'
+              grep -B4 -A15 "^--- FAIL" /tmp/test.log | head -150
+              echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
             grep -E "^--- FAIL|^panic:|^FAIL[[:space:]]" /tmp/test.log | head -40 | while IFS= read -r line; do
               echo "::error::${line}"
