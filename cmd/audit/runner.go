@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -192,7 +193,7 @@ func waitStable(a, b, folder string, quiet, timeout time.Duration) (int64, error
 }
 
 // runPhase executes one phase by name against an already-clean sandbox.
-func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) phaseResult {
+func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big int64) phaseResult {
 	start := time.Now()
 	res := phaseResult{Name: name, Measured: map[string]any{}}
 	fail := func(format string, args ...any) phaseResult {
@@ -224,29 +225,48 @@ func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) 
 			return fail("%v", err)
 		}
 		res.Measured["baseline_files"] = stable
-		const perCall = 150000
-		left := files
-		startNum := 0
-		for left > 0 {
-			n := left
-			if n > perCall {
-				n = perCall
+		if aRoot != "" {
+			// Fast path: a plain write to the share. No folder lock, so no walk
+			// to wait for (the API path costs up to one full walk per call).
+			n, b, err := localSeed(aRoot, dir, files, size, 0, 7)
+			if err != nil {
+				return fail("local seed: %v", err)
 			}
-			var r testgenResult
-			if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
-				Kind: "base", Dir: dir, Files: n, Size: 1024, Seed: 7, StartAt: startNum, GapSeconds: 1, Confirm: true,
-			}), &r); err != nil {
-				return fail("seed: %v", err)
+			res.Measured["seeded_files"], res.Measured["seeded_bytes"] = n, b
+			if big > 0 {
+				bigDir := filepath.Join(aRoot, filepath.FromSlash(dir+"/big"))
+				if err := os.MkdirAll(bigDir, 0o755); err != nil {
+					return fail("big dir: %v", err)
+				}
+				if err := writeSized(filepath.Join(bigDir, "large.bin"), big, 11, 0); err != nil {
+					return fail("big file: %v", err)
+				}
 			}
-			left -= n
-			startNum += n
-		}
-		if big > 0 {
-			var r testgenResult
-			if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
-				Kind: "base", Dir: dir + "/big", Files: 1, Size: big, Seed: 11, Confirm: true,
-			}), &r); err != nil {
-				return fail("seed big: %v", err)
+		} else {
+			const perCall = 150000
+			left := files
+			startNum := 0
+			for left > 0 {
+				n := left
+				if n > perCall {
+					n = perCall
+				}
+				var r testgenResult
+				if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
+					Kind: "base", Dir: dir, Files: n, Size: size, Seed: 7, StartAt: startNum, GapSeconds: 1, Confirm: true,
+				}), &r); err != nil {
+					return fail("seed: %v", err)
+				}
+				left -= n
+				startNum += n
+			}
+			if big > 0 {
+				var r testgenResult
+				if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
+					Kind: "base", Dir: dir + "/big", Files: 1, Size: big, Seed: 11, Confirm: true,
+				}), &r); err != nil {
+					return fail("seed big: %v", err)
+				}
 			}
 		}
 		// Force a scan on A so the new files are published without waiting for
@@ -280,10 +300,13 @@ func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) 
 			if err != nil {
 				return fail("%v", err)
 			}
-			var r testgenResult
-			if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
-				Kind: "add", Dir: dir, Files: 10, Size: 1024, Seed: 21, StartAt: 900000 + i*10, Confirm: true,
-			}), &r); err != nil {
+			if aRoot != "" {
+				if _, _, err := localSeed(aRoot, dir, 10, size, 900000+i*10, 21); err != nil {
+					return fail("add: %v", err)
+				}
+			} else if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
+				Kind: "add", Dir: dir, Files: 10, Size: size, Seed: 21, StartAt: 900000 + i*10, Confirm: true,
+			}), nil); err != nil {
 				return fail("add: %v", err)
 			}
 			t0 := time.Now()
@@ -318,7 +341,11 @@ func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) 
 		if err != nil {
 			return fail("%v", err)
 		}
-		if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
+		if aRoot != "" {
+			if _, _, err := localSeed(aRoot, dir+"/conflict", 20, 2048, 950000, 31); err != nil {
+				return fail("seed: %v", err)
+			}
+		} else if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
 			Kind: "base", Dir: dir + "/conflict", Files: 20, Size: 2048, Seed: 31, StartAt: 950000, Confirm: true,
 		}), nil); err != nil {
 			return fail("seed: %v", err)
@@ -330,15 +357,26 @@ func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) 
 		}
 		var wg sync.WaitGroup
 		errs := make(chan error, 2)
-		for i, url := range []string{a, b} {
-			wg.Add(1)
-			go func(i int, url string) {
-				defer wg.Done()
-				errs <- apiPost(url, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
-					Kind: "modify", Dir: dir + "/conflict", Files: 20, Seed: int64(41 + i), GapSeconds: 1, Confirm: true,
+		// A edits its copy locally (no lock); B edits through its API. Both are
+		// issued together so the two saves are concurrent, not sequential.
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if aRoot == "" {
+				errs <- apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
+					Kind: "modify", Dir: dir + "/conflict", Files: 20, Seed: 41, GapSeconds: 1, Confirm: true,
 				}), nil)
-			}(i, url)
-		}
+				return
+			}
+			_, _, err := localModify(aRoot, dir+"/conflict", 20, 2048, 41)
+			errs <- err
+		}()
+		go func() {
+			defer wg.Done()
+			errs <- apiPost(b, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
+				Kind: "modify", Dir: dir + "/conflict", Files: 20, Seed: 42, GapSeconds: 1, Confirm: true,
+			}), nil)
+		}()
 		wg.Wait()
 		close(errs)
 		for err := range errs {
@@ -379,7 +417,11 @@ func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) 
 		if err != nil {
 			return fail("%v", err)
 		}
-		if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
+		if aRoot != "" {
+			if _, _, err := localSeed(aRoot, dir+"/moves/src", 500, 1024, 960000, 51); err != nil {
+				return fail("seed: %v", err)
+			}
+		} else if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
 			Kind: "base", Dir: dir + "/moves/src", Files: 500, Size: 1024, Seed: 51, Confirm: true,
 		}), nil); err != nil {
 			return fail("seed: %v", err)
@@ -388,7 +430,12 @@ func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) 
 			return fail("converge before move: %v", err)
 		}
 		bu0 := bytesUp(a, folder)
-		if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
+		if aRoot != "" {
+			if err := os.Rename(filepath.Join(aRoot, filepath.FromSlash(dir+"/moves/src")),
+				filepath.Join(aRoot, filepath.FromSlash(dir+"/moves/dst"))); err != nil {
+				return fail("rename: %v", err)
+			}
+		} else if err := apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
 			Kind: "rename", Dir: dir + "/moves/src", To: dir + "/moves/dst", Confirm: true,
 		}), nil); err != nil {
 			return fail("rename: %v", err)
@@ -469,7 +516,7 @@ func percentile(v []float64, p float64) float64 {
 
 // runPhases runs the named phases in order, cleaning before each so a phase can
 // be re-run on its own (the user's requirement: re-run a part after a fix).
-func runPhases(names []string, a, b, folder, dir string, files int, size, big int64, outPath string) error {
+func runPhases(names []string, a, b, folder, dir, aRoot string, files int, size, big int64, outPath string) error {
 	rep := report{Started: time.Now()}
 	// Sample the control API throughout: an operator's page (and this harness)
 	// must stay usable while a million-file walk and a sync round run. Slow
@@ -525,7 +572,7 @@ func runPhases(names []string, a, b, folder, dir string, files int, size, big in
 			}
 		}
 		fmt.Printf("== %s\n", name)
-		r := runPhase(name, a, b, folder, dir, files, size, big)
+		r := runPhase(name, a, b, folder, dir, aRoot, files, size, big)
 		status := "PASS"
 		if !r.Passed {
 			status = "FAIL"
@@ -560,4 +607,22 @@ func cleanupWithRetry(base, folder, dir string) error {
 		return fmt.Errorf("%v (retry: %v)", err, err2)
 	}
 	return nil
+}
+
+// cleanupSide removes the sandbox, preferring the mounted share. A local removal
+// is a plain filesystem operation: no folder lock, no walk to wait for. The API
+// path is the fallback when the share is not mounted on this machine.
+func cleanupSide(aRoot, apiBase, folder, dir string) error {
+	if err := guardSandbox(dir); err != nil {
+		return err
+	}
+	if aRoot != "" {
+		p := filepath.Join(aRoot, filepath.FromSlash(dir))
+		if err := os.RemoveAll(p); err != nil {
+			return err
+		}
+		fmt.Printf("cleanup %s (local): removed\n", dir)
+		return nil
+	}
+	return cleanupWithRetry(apiBase, folder, dir)
 }

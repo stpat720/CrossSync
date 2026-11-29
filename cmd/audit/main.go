@@ -123,6 +123,7 @@ func main() {
 		b := fs.String("b", "", "daemon B base URL")
 		folder := fs.String("folder", "", "folder id")
 		dir := fs.String("dir", TestdataDir+"audit-2026-11", "sandbox dir under testdata/")
+		aRoot := fs.String("a-root", "", "local mount of A's share (e.g. Q:/) — write/cleanup locally, no folder lock")
 		phases := fs.String("phases", "P1,P3,P4,P6", "comma-separated phase list")
 		files := fs.Int("files", 100000, "small files for P1")
 		size := fs.Int64("size", 1024, "bytes per small file")
@@ -141,7 +142,7 @@ func main() {
 				list = append(list, p)
 			}
 		}
-		if err := runPhases(list, *a, *b, *folder, *dir, *files, *size, *big, *out); err != nil {
+		if err := runPhases(list, *a, *b, *folder, *dir, *aRoot, *files, *size, *big, *out); err != nil {
 			fatal("run: %v", err)
 		}
 	case "cleanup":
