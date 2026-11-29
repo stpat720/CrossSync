@@ -36,8 +36,15 @@ jobs:
       - name: Test
         run: |
           set -o pipefail
+          # NOT `set -e` semantics here: the runner's default -e would abort on
+          # the failing go test before the diagnostics below ever ran, which is
+          # exactly what happened the first three times (the only annotation was
+          # "Process completed with exit code 1" and the failing test name was
+          # lost with the log).
+          set +e
           go test ./... -count=1 -timeout 900s 2>&1 | tee /tmp/test.log
           rc=$?
+          set -e
           if [ $rc -ne 0 ]; then
             # Surface the failing test names twice: as annotations and in the
             # step summary (rendered on the run page, readable without a login —
