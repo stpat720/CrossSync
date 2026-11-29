@@ -827,7 +827,7 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 
 	// Deleted pass (only when the walk was clean).
 	emit(Progress{Phase: "deleting", Walked: walked, HashDone: hashTotal, HashTotal: hashTotal, IgnoredFiles: ignoredFiles, IgnoredBytes: ignoredBytes})
-	changes = s.detectRenames(changes, seen, claimed, collapseGateCands(gateCands), inScope, len(scope) > 0)
+	changes = s.detectRenames(changes, seen, claimed, collapseGateCands(gateCands), inScope, len(scope) > 0, scope)
 	// A scoped pass may never TOMBSTONE a path it did not look at: everything
 	// outside its scope is "not walked", not "gone". detectRenames already
 	// enforces that for deletions (and only ever pairs an outside path with a
@@ -1096,6 +1096,29 @@ func unsettledKeys(prev, current map[string]index.SettleState) map[mtKey]struct{
 	return out
 }
 
+// renameListHook is called immediately before detectRenames scans the whole
+// index for vanished entries. Tests use it to prove that a scoped pass which
+// observed nothing does not pay for that scan.
+var renameListHook func(scoped bool)
+
+// scopeOnlyExistingFiles reports whether every path a scoped pass was asked to
+// look at is a regular file that is still there. Such a pass cannot be hiding a
+// deletion or a rename: nothing vanished, and no directory was involved (a
+// directory event can hide vanished children). Anything else must take the full
+// path and discover vanished entries from the index.
+func scopeOnlyExistingFiles(root string, scope []string) bool {
+	if len(scope) == 0 {
+		return false
+	}
+	for _, name := range scope {
+		st, err := os.Lstat(filepath.Join(root, filepath.FromSlash(name)))
+		if err != nil || !st.Mode().IsRegular() {
+			return false
+		}
+	}
+	return true
+}
+
 // detectRenames pairs deleted files with added files of identical content
 // and turns each unambiguous 1:1 pair into a single Renamed change instead
 // of a delete+add pair, so the index (and peers) see a move rather than a
@@ -1111,7 +1134,21 @@ func unsettledKeys(prev, current map[string]index.SettleState) map[mtKey]struct{
 // entry that pairs with one is emitted as a Renamed change marked OutOfGate
 // — still no re-hash of the target beyond the verification read — instead of
 // a deletion, so peers can apply a move instead of destroying their copies.
-func (s *Scanner) detectRenames(changes []Change, seen map[string]bool, claimed map[string]bool, gateMoves map[string]gateCandidate, inScope func(string) bool, scoped bool) []Change {
+func (s *Scanner) detectRenames(changes []Change, seen map[string]bool, claimed map[string]bool, gateMoves map[string]gateCandidate, inScope func(string) bool, scoped bool, scope []string) []Change {
+	// A scoped pass that found NOTHING and whose scope is entirely files still
+	// present on disk cannot have a deletion or a rename to discover. Skipping
+	// the global list matters: this function discovers deletions by scanning
+	// the whole index, which on a million-file folder is a full 1.06M-row read
+	// that competes with the sync path for SQLite. Measured live: each file the
+	// sync applied triggered a watcher pass, every pass ran this scan, and the
+	// round crawled at ~30 s per file ("27 of 37" for minutes). A file that
+	// vanished, or a directory event, still takes the full path below.
+	if scoped && len(changes) == 0 && scopeOnlyExistingFiles(s.root, scope) {
+		return changes
+	}
+	if renameListHook != nil {
+		renameListHook(scoped)
+	}
 	// Index of the added-file changes with hashed content, grouped by
 	// content key, so a deleted entry can find a same-content target.
 	addedByKey := map[string][]int{}
