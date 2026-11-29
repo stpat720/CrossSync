@@ -29,7 +29,7 @@ func main() {
 		plan()
 	case "gen":
 		fs := flag.NewFlagSet("gen", flag.ExitOnError)
-		root := fs.String("root", "", "corpus root (the sandbox share, e.g. A:\\ on a mapped drive)")
+		root := fs.String("root", "", "corpus root, INSIDE the folder's testdata/ subtree")
 		files := fs.Int("files", 300000, "small files to create")
 		big := fs.Int("big", 40, "large files to create")
 		bigMB := fs.Int("bigsize", 4096, "size of each large file, MiB")
@@ -38,8 +38,84 @@ func main() {
 		if *root == "" {
 			fatal("gen: -root is required")
 		}
+		if err := guardSandbox(strings.ReplaceAll(*root, "\\", "/")); err != nil {
+			fatal("gen: %v", err)
+		}
 		if err := generate(*root, *files, *dirs, *big, int64(*bigMB)<<20); err != nil {
 			fatal("gen: %v", err)
+		}
+	case "backup":
+		fs := flag.NewFlagSet("backup", flag.ExitOnError)
+		url := fs.String("url", "", "daemon base URL")
+		out := fs.String("out", "", "file to write the tar.gz to")
+		_ = fs.Parse(args)
+		if *url == "" || *out == "" {
+			fatal("backup: -url and -out are required")
+		}
+		if err := backup(*url, *out); err != nil {
+			fatal("backup: %v", err)
+		}
+	case "restore-check":
+		fs := flag.NewFlagSet("restore-check", flag.ExitOnError)
+		file := fs.String("archive", "", "backup tar.gz to verify")
+		_ = fs.Parse(args)
+		if *file == "" {
+			fatal("restore-check: -archive is required")
+		}
+		members, dbs, err := inspectBackup(*file)
+		if err != nil {
+			fatal("restore-check: %v", err)
+		}
+		if members == 0 || dbs == 0 {
+			fatal("restore-check: %d members, %d valid index snapshots — not restorable", members, dbs)
+		}
+		fmt.Printf("restore-check: ok — %d members, %d index snapshot(s)\n"+
+			"  restore: stop the daemon, untar config.yaml/cert.pem/key.pem over /config,\n"+
+			"  place index/<folder>.db as <meta_dir>/<folder>/index.db, start the daemon.\n", members, dbs)
+	case "seed":
+		fs := flag.NewFlagSet("seed", flag.ExitOnError)
+		url := fs.String("url", "", "daemon base URL")
+		folder := fs.String("folder", "", "folder id")
+		dir := fs.String("dir", TestdataDir+"audit", "sandbox dir (must be under testdata/)")
+		kind := fs.String("kind", "base", "base|add|modify|rename|truncate|cleanup")
+		files := fs.Int("files", 0, "files to create")
+		size := fs.Int64("size", 0, "bytes per file")
+		seedVal := fs.Int64("seed", 1, "deterministic content seed")
+		start := fs.Int("start", 0, "first file number")
+		gap := fs.Int("gap", 1, "seconds between deterministic mtimes")
+		_ = fs.Parse(args)
+		if *url == "" || *folder == "" {
+			fatal("seed: -url and -folder are required")
+		}
+		_, err := seed(*url, *folder, testgenSpec{Kind: *kind, Dir: *dir, Files: *files,
+			Size: *size, Seed: *seedVal, StartAt: *start, GapSeconds: *gap})
+		if err != nil {
+			fatal("seed: %v", err)
+		}
+	case "snapshot":
+		fs := flag.NewFlagSet("snapshot", flag.ExitOnError)
+		url := fs.String("url", "", "daemon base URL")
+		folder := fs.String("folder", "", "folder id")
+		out := fs.String("out", "", "file to write (empty = stdout)")
+		_ = fs.Parse(args)
+		if *url == "" || *folder == "" {
+			fatal("snapshot: -url and -folder are required")
+		}
+		if err := snapshot(*url, *folder, *out); err != nil {
+			fatal("snapshot: %v", err)
+		}
+	case "diff":
+		fs := flag.NewFlagSet("diff", flag.ExitOnError)
+		before := fs.String("before", "", "snapshot before the phase")
+		after := fs.String("after", "", "snapshot after the phase")
+		sf := fs.Int("sandbox-files", 0, "files the sandbox wrote")
+		sb := fs.Int64("sandbox-bytes", 0, "bytes the sandbox wrote")
+		_ = fs.Parse(args)
+		if *before == "" || *after == "" {
+			fatal("diff: -before and -after are required")
+		}
+		if err := diffSnapshots(*before, *after, *sf, *sb); err != nil {
+			fatal("diff: %v", err)
 		}
 	case "check":
 		fs := flag.NewFlagSet("check", flag.ExitOnError)
@@ -76,8 +152,16 @@ func usage() {
 	fmt.Fprint(os.Stderr, `crosssync audit
 
   audit plan                      print the phases, gates and targets
+  audit backup -url URL -out FILE      download config+index snapshot (tar.gz)
+  audit restore-check -archive FILE    verify an archive is restorable
+  audit seed -url URL -folder ID [-dir testdata/audit] [-kind base] [-files N] [-size B]
+                                       build the sandbox corpus through the daemon
+  audit snapshot -url URL -folder ID [-out FILE]
+                                       record folder counters (before/after)
+  audit diff -before A -after B [-sandbox-files N] [-sandbox-bytes B]
+                                       assert only the sandbox moved
   audit gen -root DIR [-files N] [-dirs N] [-big N] [-bigsize MiB]
-                                  generate the audit corpus
+                                  generate a corpus locally (must be under testdata/)
   audit verify -root DIR          count what is on disk (files, bytes)
   audit check -a URL -b URL -folder ID [-wait 30m]
                                   wait for both indexes to converge and report

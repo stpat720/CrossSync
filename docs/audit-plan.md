@@ -1,7 +1,7 @@
-# Battle-test audit: 3D-artist workload at production scale
+# Battle-test audit: 3D-artist workload on the production folder
 
-Status: design + scaffold. `cmd/audit` implements `plan`, `gen` and `check` today;
-the mutating phases are specified here and land one per pass.
+Status: design + scaffold. `cmd/audit` implements `backup`, `restore-check`,
+`seed`, `snapshot`, `check` and `plan`; the remaining phases land one per pass.
 
 ## Why an audit rather than more unit tests
 
@@ -15,129 +15,148 @@ Every defect of the last two days was invisible at small scale and obvious at
 | 30 s per file | each applied file tripped a watcher pass, which listed the whole index to find deletions | the index is 1M rows |
 | full index re-sent per retry | delta marker only advanced when a session completed | the index is 2.1M change records |
 
-So the audit runs against a folder with **the same row count**, not a toy corpus,
-and asserts on *time*, not just on final equality.
+So the audit runs on the **production daemons and the production index**, and
+asserts on *time*, not only on final equality.
 
-## Safety model: the production database is never the subject
+## Correction to the first draft
 
-The audit runs on **two sandbox daemons**, one per box, alongside production:
+The first draft proposed a second sandbox daemon with its own database. That was
+wrong for this case: the defects live in paths whose cost is the row count of the
+real index, and a fresh database has none of the real history behind it. The
+audit runs against the live pair.
 
-- Tower: share `/mnt/user/audit`, meta `/config-audit`, API `:55656`
-- NAS-02: share `/mnt/user/audit`, meta `/config-audit`, API `:55656`
-- Same binary as production (that is the point — you audit what you ship).
+Safety comes from **where the audit is allowed to write**, not from a different
+database. The daemon already has the primitive:
 
-Nothing under `/mnt/user/Assets` or its index is opened by the harness. The
-production row count is reproduced by *generating that many entries*, not by
-borrowing the real database:
+- `POST /api/folders/{id}/testdata` writes only under `<root>/testdata/`
+  (`testgen.resolve` refuses anything else), needs `"confirm": true`, and is
+  capped at 200,000 files / 8 GiB per call.
+- Generation is deterministic (`seed`, `mtime`, `gap_seconds`), so the same spec
+  produces byte- and mtime-identical corpora.
 
-- 300,000 small files (worst case for row-count work: one row per file, and the
-  plan/scan/lock paths all run their O(index) code)
-- 40 large files at 2–8 GB (worst case for throughput)
-- directory depth and naming that matches 3D work: `Shot_010_final v3.max`,
-  `textures/wood_diffuse.1001.exr`, spaces, parentheses, unicode
+So: a new top-level folder in the share — `testdata/audit-*` — and every mutation
+of this audit happens inside it. Nothing else is written, renamed or deleted.
 
-Disk cost ≈ 250 GB of the 9.6 TB free. Time: corpus generation ~5 min, full audit
-~90 min.
+## Safety model
 
-**Production integrity is still asserted**, read-only, either side of the audit:
-`PRAGMA integrity_check` on a *copy* of the production index (never the live
-file), plus frozen counters (`files`, `size`, `tombstones`) and that
-`last_sync` keeps advancing during the window. Any deviation aborts the audit.
+1. **Database backup first, both nodes.** `GET /api/backup` streams a tar.gz with
+   `config.yaml`, `cert.pem`, `key.pem`, and a **consistent per-folder index
+   snapshot** taken with `VACUUM INTO` (`index/<folder>.db`), plus a MANIFEST
+   that documents restore. P0 downloads it, records the sha256, and verifies the
+   members. `audit restore-check` verifies an archive is complete and its index
+   snapshots carry a valid SQLite header before anyone replaces a live file.
+2. **Writes are confined to `testdata/`.** The generator refuses to leave that
+   subtree; the harness refuses to run a phase whose dir does not start with
+   `testdata/`.
+3. **No mass-delete phase.** Removed on request. The audit never deletes user
+   data and does not test the deletion guard by deleting half a folder. Teardown
+   removes only the `testdata/audit-*` subtree it created, as an explicit last
+   step.
+4. **Outside-the-sandbox invariants**, asserted every phase:
+   - `files` and `size` change by exactly the sandbox's own delta;
+   - `drift_missing`/`drift_unknown` stay 0;
+   - no path outside `testdata/` appears in the operations the harness issued.
 
-If you want the audit pointed at the real 1M-row database instead, the only safe
-form is a third daemon on a *copy* of the share (copy-on-write or a snapshot),
-because phases 5–7 deliberately delete and restore content.
+If an invariant fails, the run stops and reports; nothing else is touched.
+
+## Corpus (inside `testdata/`, built through the daemon)
+
+| what | how | why |
+| --- | --- | --- |
+| 300k small files (≈1 KB) | two `testdata` calls (`files: 150000`) | row-count work: plan/scan/lock paths all run O(index) |
+| 40 large files, 2–8 GiB | `testdata` calls with `size`, 4 per call (8 GiB cap) | throughput and detection latency at artist sizes |
+| 3D naming | generator names carry spaces, parentheses, mixed case | path handling differs from synthetic tests |
+| byte-identical twins | same `seed` on both nodes | "in sync" must mean identical content, not similar |
+
+Disk: ≈290 GB of the 9.6 TB free. Rows added: 300k on top of 1.06M — that is the
+point: every O(index) path now runs on ~1.36M rows.
 
 ## Phases and gates
 
-Every phase records `/metrics` before and after, samples `/api/status` every 2 s,
-and dumps goroutines every 10 s. A phase FAILS on its gates; it does not "note
-and continue". The sampler also fails the phase if any sync-path goroutine is
-blocked > 30 s in a lock or a database call, or if `/api/status` p99 > 1 s —
-that is the detector for the class of defect we keep finding.
+Each phase records `/metrics` before/after, samples `/api/status` every 2 s and
+goroutines every 10 s. **A phase fails on its numbers.** The sampler fails the run
+if a sync-path goroutine is blocked > 30 s in a lock or a DB call, or if
+`/api/status` p99 > 1 s — the detector for every stall found so far.
 
-### P0 — Baseline and integrity
-- `check` both daemons, both sandbox folders empty, production untouched.
-- Gate: `PRAGMA integrity_check` = ok on all sandbox DBs; production counters
-  unchanged.
+### P0 — Backup and baseline
+- `audit backup` both nodes; verify members; record sha256 and versions.
+- Record `files/size/drift/last_sync`; confirm the pair is healthy before
+  anything is written.
+- Measure raw throughput on the same link/disk (plain copy over the same path) —
+  every later MB/s is a percentage of this.
 
-### P1 — First convergence at scale
-Seed 300k files + 40 large files on Tower; do not touch NAS.
-- Gate: both indexes reach the same `files`/`size` counts; wall clock recorded;
-  p95 per-file latency < 5 s for small files; large files ≥ 60% of the raw
-  `dd`/SMB baseline measured in P0 on the same link; round tail (last file
-  committed → round end) < 60 s.
+### P1 — Seed and converge at scale
+Two `testdata` calls on Tower (300k files) + 40 large files; NAS pulls.
+- Gate: identical `files`/`size` on both nodes; convergence < 60 min; p95
+  per-file latency < 5 s after the first 10k; round tail (last commit → round
+  end) < 60 s; zero watcher-triggered full index scans.
 
-### P2 — Large-file throughput and detection latency
-Write 2 / 4 / 8 GB files, one at a time then two concurrently.
-- Gate: time from `close()` to visible+hashed on the peer; MB/s vs baseline;
-  no round restart; `bytes_down` monotonic.
+### P2 — Large files
+2 / 4 / 8 GiB, sequential, then two concurrently.
+- Gate: time from generator close to visible+hashed on the peer; MB/s ≥ **60% of
+  the P0 baseline**; `bytes_down` monotonic; no round restart; no conflict copy.
 
-### P3 — Small-file latency under an idle system
-Create 100 files 10 s apart on Tower.
-- Gate: p95 detect→visible < 5 s, p99 < 10 s, zero full-index scans triggered
-  by the watcher (asserted from `renameListHook` counters exposed in metrics,
-  or by goroutine sampling).
+### P3 — Small-file latency, idle system
+10 calls of 10 files, 10 s apart.
+- Gate: p95 detect→visible < 5 s, p99 < 10 s. (Baseline before the watcher fix:
+  ~30 s per item.)
 
 ### P4 — Concurrent edits (the safety mechanism)
-The 3D-artist case, in order:
-1. Tower creates `scene.max` (v1).
-2. NAS edits it → v2 propagates.
-3. Tower edits it while v2 is still in flight → v3.
-- Gate: exactly one live file; its content is one of the two later saves; the
-  other survives as a `.sync-conflict` copy; no tombstone; nothing silently
-  overwritten. Repeat 20× to catch a race, not a lucky ordering.
+The artist case: Tower creates `scene.max`; NAS `modify`s the same paths with a
+different seed; Tower `modify`s again while NAS's version is in flight. 20×.
+- Gate: exactly one live file per path; its content equals one of the two later
+  saves; the other survives as `.sync-conflict`; no tombstone; both versions
+  recoverable.
 
-### P5 — Save-and-rename churn (how Max/Maya actually write)
-Write to `scene.max.tmp`, then rename over `scene.max`, 50× on each side.
-- Gate: peer sees one live file, no `.tmp` residue, no duplicate versions, no
-  conflict copies (a same-size rewrite is not a concurrent edit).
+### P5 — Save-and-rename
+Write-then-rename over the live file, 50× each side — how Max and Maya save.
+- Gate: one live file on the peer; no `.tmp` residue; no duplicate versions; no
+  spurious conflict.
 
-### P6 — Rename/move economy
-Rename 500 files and 20 directories on Tower.
-- Gate: `bytes_up` on Tower grows by < 1% of the moved bytes (moves must not
+### P6 — Move economy
+20 directory renames inside the sandbox (≈500 files moved).
+- Gate: `bytes_up` grows by < 1% of the moved bytes (a move must not
   re-transfer); peer ends byte-identical.
 
-### P7 — Deletion safety and the guard
-Delete 0.3% (guard below threshold) then 50% (guard trips).
-- Gate: below threshold, peers delete; above, nothing is unlinked, hold copies
-  exist and `pending_deletions` is visible; restore from hold returns the exact
-  bytes.
+### P7 — Walk vs watcher
+Start a full walk on NAS, then add a file on Tower 10 s in.
+- Gate: visible on NAS < 30 s **while the walk runs**; the walk completes without
+  tombstoning it.
 
-### P8 — Walk vs watcher (the feature just built)
-Start a full walk on NAS, then create a file on Tower 10 s in.
-- Gate: the file is visible on NAS within 30 s *while the walk runs*; the walk
-  completes without tombstoning it; no index scan per watcher pass.
+### P8 — Crash mid-transfer
+Restart the NAS daemon during an 8 GiB transfer.
+- Gate: after restart the file completes, hash matches, no partial file at the
+  final path, no duplicate index rows, `integrity_check` ok.
 
-### P9 — Crash mid-transfer
-Restart the NAS daemon during an 8 GB transfer.
-- Gate: after restart the file completes, hash matches, no partial file is
-  visible at the final path, `integrity_check` ok, no duplicate index rows.
+### P9 — Integrity and invariants
+- `PRAGMA integrity_check` on both index DBs, run against the backup snapshot so
+  the live file is never opened for writing.
+- `drift_missing/unknown` = 0; counts equal; conflict count equals P4's.
+- Outside-the-sandbox invariants hold.
 
-### P10 — Final integrity
-- Gate: `integrity_check` ok both sides; `drift_missing/unknown` = 0; counts
-  equal; conflict count equals what P4 created; production untouched.
+### P10 — Teardown (explicit, last)
+`testgen cleanup` of `testdata/audit-*` on one side; the peer follows.
+- Gate: both indexes return to their P0 counts; drift 0; backups still on disk.
 
 ## Report
 
-`cmd/audit` writes `audit-report.json` (per-phase: gates, measured values,
-metrics deltas) and a one-page markdown summary with the numbers that matter:
-convergence time, p50/p95/p99 per-file latency, large-file MB/s vs baseline,
-round tail, API p99, and every failed gate with its measured value.
+`audit-report.json` + a one-page summary: convergence time, p50/p95/p99 per-file
+latency, large-file MB/s vs baseline, round tail, API p99, every failed gate with
+its measured value, and the sha256 of both backups.
 
 ## What must be true before the audit means anything
 
-- Both boxes on the same binary (record `version` in the report).
+- Both boxes on the same binary (recorded in the report).
 - Nothing else saturating the array during P1–P3 (a busy Immich/Resilio run makes
   throughput numbers meaningless — measure the baseline in the same window).
-- The sandbox folders are not shared with production peers (separate daemon
-  instance, separate peer config).
+- `testdata/` is not excluded by an ignore rule on either side.
 
 ## Open decisions
 
-1. Sandbox share paths and ports (`/mnt/user/audit`, `:55656` proposed).
-2. Corpus size: 300k files / 250 GB (proposed) vs the full 1.06M / 8 TB. The row
-   count is what breaks us; 300k reproduces every O(index) path in ~90 min
-   instead of ~2 days.
-3. Where the harness runs: Windows here with the sandbox shares mapped, or on a
-   box inside a container.
+1. Sandbox dir name: `testdata/audit-2026-11` (default) — inside the folder, so it
+   syncs like any other content.
+2. Corpus size now: 300k files / ≈290 GB (≈40 min to seed through the API). A full
+   1.06M-file sandbox is possible (six calls) but triples every phase; recommend
+   300k first, then one overnight run at full size.
+3. Where the harness runs: this Windows box over the control APIs. Only P0's raw
+   baseline wants a mapped share; everything else runs through the daemon.
