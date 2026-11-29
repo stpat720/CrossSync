@@ -200,6 +200,18 @@ func (s *Store) init() error {
 	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_events_peer ON events(peer_id)`); err != nil {
 		return fmt.Errorf("events: idx_events_peer: %w", err)
 	}
+	// The "needs attention" count (countOpen) runs on the status path every five
+	// seconds. Without this index it scans the WHOLE log: applied/informational
+	// events are severity 0 and are the overwhelming majority — 1,383,453 rows
+	// on a live million-file folder, where one such scan held the store lock for
+	// minutes and stalled a sync round's event writes (the round never finished).
+	// A partial index over exactly the open warn+ rows keeps the count
+	// proportional to what actually needs attention. The predicate must be
+	// literal (SQLite only uses a partial index when the query's WHERE provably
+	// implies it), which is why countOpen spells out severity>=1.
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_events_open ON events(folder, path, category) WHERE resolution=0 AND severity>=1`); err != nil {
+		return fmt.Errorf("events: idx_events_open: %w", err)
+	}
 	return nil
 }
 
@@ -561,9 +573,13 @@ func (s *Store) countOpen(folder string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var n int64
+	// severity>=1 is spelled out rather than bound: it must match the predicate
+	// of idx_events_open literally, or SQLite cannot use the partial index and
+	// this turns into a full scan of the log on the status path (see init).
+	// TestSevWarnIsOne pins the constant.
 	q := `SELECT COUNT(*) FROM (SELECT 1 FROM events
-		 WHERE resolution=0 AND severity>=?`
-	args := []any{int(SevWarn)}
+		WHERE resolution=0 AND severity>=1`
+	var args []any
 	if folder != "" {
 		q += ` AND folder=?`
 		args = append(args, folder)
