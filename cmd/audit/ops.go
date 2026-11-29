@@ -68,10 +68,90 @@ func backup(base, out string) error {
 			return fmt.Errorf("backup is missing %s — restore would be incomplete", m)
 		}
 	}
-	if indexDBs == 0 {
-		return fmt.Errorf("backup has no index/<folder>.db snapshot: the database this audit protects is not in it")
+	// Every folder the daemon knows must be IN the archive. A backup that
+	// silently omits the big index (VACUUM INTO needs as much temp space as the
+	// database) looks successful and restores a node that has to re-walk a
+	// million files — or, worse, one that reports a smaller index than the disk.
+	folders, err := fetchFolderIDs(base)
+	if err != nil {
+		return fmt.Errorf("backup: cannot list folders to verify against: %w", err)
+	}
+	have, err := indexMembers(out)
+	if err != nil {
+		return err
+	}
+	var missing []string
+	for _, id := range folders {
+		if !have[id] {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("backup is missing the index snapshot for %d folder(s): %s — "+
+			"the daemon logs why (usually no temp space for VACUUM INTO); this archive is not a safe restore point",
+			len(missing), strings.Join(missing, ", "))
 	}
 	return nil
+}
+
+// fetchFolderIDs lists the folder ids the daemon serves, so a backup can be
+// checked for completeness rather than for "at least one index".
+func fetchFolderIDs(base string) ([]string, error) {
+	cl := &http.Client{Timeout: 30 * time.Second}
+	resp, err := cl.Get(strings.TrimRight(base, "/") + "/api/folders")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("GET /api/folders: HTTP %d", resp.StatusCode)
+	}
+	var rows []struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if r.ID != "" {
+			ids = append(ids, r.ID)
+		}
+	}
+	return ids, nil
+}
+
+// indexMembers reports which folder ids have a valid SQLite snapshot in the
+// archive.
+func indexMembers(file string) (map[string]bool, error) {
+	out := map[string]bool{}
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return nil, err
+	}
+	tr := tar.NewReader(gz)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		name := strings.TrimPrefix(h.Name, "index/")
+		if name == h.Name || !strings.HasSuffix(name, ".db") {
+			continue
+		}
+		head := make([]byte, 16)
+		if _, err := io.ReadFull(tr, head); err == nil && strings.HasPrefix(string(head), "SQLite format 3") {
+			out[strings.TrimSuffix(name, ".db")] = true
+		}
+	}
 }
 
 func inspectBackup(file string) (members, indexDBs int, err error) {

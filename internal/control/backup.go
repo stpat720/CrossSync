@@ -4,15 +4,21 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
-// backupEntry is one file inside a backup archive.
+// backupEntry is one file inside a backup archive. Either data (a small file
+// held in memory) or path (a file streamed from disk) is set: the index
+// snapshots are multi-gigabyte on a large folder, and reading one into RAM to
+// hand it to the tar writer is how a backup becomes an out-of-memory kill.
 type backupEntry struct {
 	name string
 	data []byte
+	path string
 	mode int64
 }
 
@@ -53,13 +59,20 @@ func (s *Service) handleBackup(w http.ResponseWriter, r *http.Request) {
 	// Per-folder index snapshots. Each is taken with VACUUM INTO so it is
 	// consistent while the daemon runs; a failure for one folder is logged and
 	// skipped rather than failing the whole backup.
+	var missing []string
 	for id, f := range s.n.Folders {
 		if f.Ix == nil {
 			continue
 		}
-		tmp, err := os.CreateTemp("", "crosssync-index-*.db")
+		// Snapshot on the META volume, not in TMPDIR. /tmp inside a container is
+		// often a tmpfs sized for small files, and VACUUM INTO needs as much
+		// free space as the database itself (2.4 GB on our 1.06M-file folder):
+		// on Tower that failure skipped the Assets snapshot silently, and the
+		// archive looked like a backup while containing only the small folder.
+		tmp, err := os.CreateTemp(s.n.Cfg.MetaDir, "crosssync-snapshot-*.db")
 		if err != nil {
 			s.n.Logf("backup: temp for index %s: %v", id, err)
+			missing = append(missing, id)
 			continue
 		}
 		tmpName := tmp.Name()
@@ -67,17 +80,21 @@ func (s *Service) handleBackup(w http.ResponseWriter, r *http.Request) {
 		if err := f.Ix.SnapshotTo(tmpName); err != nil {
 			s.n.Logf("backup: snapshot index %s: %v", id, err)
 			_ = os.Remove(tmpName)
+			missing = append(missing, id)
 			continue
 		}
-		if b, err := os.ReadFile(tmpName); err == nil {
-			entries = append(entries, backupEntry{name: "index/" + id + ".db", data: b, mode: 0o600})
-		} else {
-			s.n.Logf("backup: read index snapshot %s: %v", id, err)
-		}
-		_ = os.Remove(tmpName)
+		entries = append(entries, backupEntry{name: "index/" + id + ".db", path: tmpName, mode: 0o600})
 	}
 	entries = append(entries, backupEntry{name: "MANIFEST.txt", mode: 0o644,
-		data: []byte(s.backupManifest(len(cfg) > 0))})
+		data: []byte(s.backupManifest(len(cfg) > 0, missing))})
+	// The snapshots are streamed; remove them once the response is written.
+	defer func() {
+		for _, e := range entries {
+			if e.path != "" {
+				_ = os.Remove(e.path)
+			}
+		}
+	}()
 
 	filename := fmt.Sprintf("crosssync-backup-%s-%s.tar.gz", s.n.Name, time.Now().Format("20060102-150405"))
 	w.Header().Set("Content-Type", "application/gzip")
@@ -89,13 +106,38 @@ func (s *Service) handleBackup(w http.ResponseWriter, r *http.Request) {
 	tw := tar.NewWriter(gz)
 	now := time.Now()
 	for _, e := range entries {
+		var size int64
+		if e.path != "" {
+			st, err := os.Stat(e.path)
+			if err != nil {
+				s.n.Logf("backup: stat %s: %v", e.name, err)
+				break
+			}
+			size = st.Size()
+		} else {
+			size = int64(len(e.data))
+		}
 		hdr := &tar.Header{
-			Name: e.name, Mode: e.mode, Size: int64(len(e.data)),
+			Name: e.name, Mode: e.mode, Size: size,
 			ModTime: now, Typeflag: tar.TypeReg, Format: tar.FormatPAX,
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
 			s.n.Logf("backup: write header %s: %v", e.name, err)
 			break
+		}
+		if e.path != "" {
+			f, err := os.Open(e.path)
+			if err != nil {
+				s.n.Logf("backup: open %s: %v", e.path, err)
+				break
+			}
+			_, cerr := io.Copy(tw, f)
+			_ = f.Close()
+			if cerr != nil {
+				s.n.Logf("backup: stream %s: %v", e.name, cerr)
+				break
+			}
+			continue
 		}
 		if _, err := tw.Write(e.data); err != nil {
 			s.n.Logf("backup: write %s: %v", e.name, err)
@@ -113,14 +155,26 @@ func (s *Service) handleBackup(w http.ResponseWriter, r *http.Request) {
 
 // backupManifest is the human-readable README that travels inside the archive;
 // a restore months later should not require guessing what the files are.
-func (s *Service) backupManifest(hasConfig bool) string {
+func (s *Service) backupManifest(hasConfig bool, missing []string) string {
+	warn := ""
+	if len(missing) > 0 {
+		warn = fmt.Sprintf(`
+WARNING — INCOMPLETE
+--------------------
+No index snapshot could be taken for: %s
+VACUUM INTO needs free space equal to the database size on the meta_dir volume
+(and the daemon must be able to create a file there). Restoring this archive
+leaves those folders to be rebuilt by a full first scan: correct, but slow on a
+million-file folder, and peers will see a first-time exchange for it.
+`, strings.Join(missing, ", "))
+	}
 	return fmt.Sprintf(`CrossSync node backup
 =====================
 
 device:  %s
 version: %s
 created: %s
-
+%s
 Contents
 --------
 config.yaml  %s
@@ -154,7 +208,7 @@ Restore
    the expected file counts, and the peers still show this node's fingerprint
    (restoring cert.pem + key.pem keeps the identity, so no re-pairing is
    needed).
-`, s.n.Name, s.Version, time.Now().Format(time.RFC3339),
+`, s.n.Name, s.Version, time.Now().Format(time.RFC3339), warn,
 		map[bool]string{true: "included", false: "MISSING — this archive is incomplete"}[hasConfig],
 		s.n.Fingerprint())
 }

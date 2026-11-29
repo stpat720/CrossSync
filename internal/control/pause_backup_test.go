@@ -172,6 +172,21 @@ func TestBackupArchive(t *testing.T) {
 			t.Fatalf("manifest does not mention %q:\n%s", want, manifest)
 		}
 	}
+	// The index snapshot must be IN the archive and must be a real SQLite file:
+	// it is streamed from disk now (a 2.4 GB snapshot read into memory was an
+	// OOM waiting for a large folder), so a regression here would silently back
+	// up config only — exactly the failure that made Tower's archive look valid
+	// while it held no Assets index.
+	idx, ok := files["index/data.db"]
+	if !ok {
+		t.Fatalf("archive has no index/data.db (members: %v)", keysOf(files))
+	}
+	if len(idx) < 512 || !bytes.HasPrefix(idx, []byte("SQLite format 3")) {
+		t.Fatalf("index/data.db is %d bytes and does not start with a SQLite header", len(idx))
+	}
+	if bytes.Contains(manifest, []byte("INCOMPLETE")) {
+		t.Fatalf("manifest reports an incomplete backup although every folder snapped:\n%s", manifest)
+	}
 }
 
 func keysOf(m map[string][]byte) []string {
