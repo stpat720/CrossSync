@@ -21,17 +21,6 @@ type roundState struct {
 	// the peer acknowledges the index) must not make a folder's FIRST sync look
 	// like a change after a prior sync.
 	hadPrior bool
-	// Progress of THIS round, published while it runs. The pending counters
-	// are a snapshot taken when the round started (the 5 s refresher stays out
-	// of a round's way on purpose: a rebuild on a million-file index holds the
-	// engine lock for minutes), so without these a 5-hour round reads as
-	// "0 pending" on both nodes while files are visibly moving. These are the
-	// live answer: files/bytes this round set out to move, and how many it has
-	// finished so far.
-	filesTotal int
-	bytesTotal int64
-	filesDone  int
-	bytesDone  int64
 }
 
 // BeginRound records that a sync round with peerID starts now for this folder.
@@ -59,6 +48,17 @@ func (e *Engine) BeginRoundWithPrior(peerID uint64, hadPrior bool) {
 	r.busy = true
 	r.started = time.Now()
 	r.hadPrior = hadPrior
+	// Progress lives in atomics, NOT in the engine lock: /api/status reads it on
+	// every poll, and the planner holds that lock across a full index walk while
+	// it rebuilds pending. Measured with the lock-guarded version: status p95
+	// 35 s, p99 66 s, max 90 s on a 1.06M-file folder, because every request
+	// queued behind rebuildPendingLocked -> ListAll.
+	e.roundActive.Store(true)
+	e.roundStartedAt.Store(r.started.UnixNano())
+	e.roundFilesTotal.Store(0)
+	e.roundFilesDone.Store(0)
+	e.roundBytesTotal.Store(0)
+	e.roundBytesDone.Store(0)
 }
 
 // HadPriorRound reports whether the current (or last) round with peerID started
@@ -79,7 +79,22 @@ func (e *Engine) EndRound(peerID uint64) {
 	defer e.mu.Unlock()
 	if r := e.rounds[peerID]; r != nil {
 		r.busy = false
-		r.filesTotal, r.bytesTotal, r.filesDone, r.bytesDone = 0, 0, 0, 0
+	}
+	// Only clear the published progress when no round is left, so one peer
+	// finishing does not blank the row another is still filling.
+	busy := false
+	for _, r := range e.rounds {
+		if r != nil && r.busy {
+			busy = true
+		}
+	}
+	if !busy {
+		e.roundActive.Store(false)
+		e.roundFilesTotal.Store(0)
+		e.roundFilesDone.Store(0)
+		e.roundBytesTotal.Store(0)
+		e.roundBytesDone.Store(0)
+		e.roundStartedAt.Store(0)
 	}
 }
 
@@ -89,13 +104,16 @@ func (e *Engine) EndRound(peerID uint64) {
 // denominator instead of the stale round-start snapshot.
 func (e *Engine) BeginRoundWork(peerID uint64, files int, bytes int64) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	r := e.rounds[peerID]
-	if r == nil {
+	_, known := e.rounds[peerID]
+	e.mu.Unlock()
+	if !known {
 		return
 	}
-	r.filesTotal, r.bytesTotal = files, bytes
-	r.filesDone, r.bytesDone = 0, 0
+	e.roundPeer.Store(peerID)
+	e.roundFilesTotal.Store(int64(files))
+	e.roundBytesTotal.Store(bytes)
+	e.roundFilesDone.Store(0)
+	e.roundBytesDone.Store(0)
 }
 
 // RoundFileDone counts one file this round finished (transferred, applied from
@@ -103,12 +121,16 @@ func (e *Engine) BeginRoundWork(peerID uint64, files int, bytes int64) {
 // deletion). bytes is what the file would have cost on the wire; 0 for
 // metadata-only work.
 func (e *Engine) RoundFileDone(peerID uint64, bytes int64) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if r := e.rounds[peerID]; r != nil && r.busy {
-		r.filesDone++
-		r.bytesDone += bytes
+	if !e.roundActive.Load() {
+		return
 	}
+	// Progress belongs to the peer whose round published the totals; another
+	// peer's files are not this folder's remaining work.
+	if p := e.roundPeer.Load(); p != 0 && p != peerID {
+		return
+	}
+	e.roundFilesDone.Add(1)
+	e.roundBytesDone.Add(bytes)
 }
 
 // RoundProgress reports the live progress of the round with this folder's peer:
@@ -116,24 +138,18 @@ func (e *Engine) RoundFileDone(peerID uint64, bytes int64) {
 // round is in flight, in which case the caller should use the pending counters
 // (which are refreshed outside a round).
 func (e *Engine) RoundProgress() (filesTotal, filesDone int, bytesTotal, bytesDone int64, started time.Time, active bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, r := range e.rounds {
-		if r == nil || !r.busy {
-			continue
-		}
-		active = true
-		if started.IsZero() || r.started.Before(started) {
-			started = r.started
-		}
-		if r.filesTotal > filesTotal {
-			filesTotal = r.filesTotal
-		}
-		filesDone += r.filesDone
-		bytesTotal += r.bytesTotal
-		bytesDone += r.bytesDone
+	// NO LOCK. This is called by /api/status on every poll; the engine lock is
+	// held for minutes by the pending rebuild, and taking it here made a status
+	// poll wait for that rebuild (measured: p99 66 s, max 90 s).
+	if !e.roundActive.Load() {
+		return 0, 0, 0, 0, time.Time{}, false
 	}
-	return filesTotal, filesDone, bytesTotal, bytesDone, started, active
+	ns := e.roundStartedAt.Load()
+	if ns > 0 {
+		started = time.Unix(0, ns)
+	}
+	return int(e.roundFilesTotal.Load()), int(e.roundFilesDone.Load()),
+		e.roundBytesTotal.Load(), e.roundBytesDone.Load(), started, true
 }
 
 // roundBusyLocked reports whether a round with peerID is in flight.

@@ -254,6 +254,19 @@ type Engine struct {
 	// that were idle and perfectly in sync.
 	rounds map[uint64]*roundState
 
+	// Round progress, published to /api/status. ATOMICS, not the engine lock:
+	// the lock is held for minutes by rebuildPendingLocked, and a status poll
+	// that waited for it measured p99 66 s on a 1.06M-file folder. These are
+	// written by the pull path (BeginRoundWork/RoundFileDone) and read by every
+	// status request, so neither side may block on the other.
+	roundActive     atomic.Bool
+	roundPeer       atomic.Uint64
+	roundStartedAt  atomic.Int64
+	roundFilesTotal atomic.Int64
+	roundFilesDone  atomic.Int64
+	roundBytesTotal atomic.Int64
+	roundBytesDone  atomic.Int64
+
 	// pendingCache holds the last computed pending lists together with the
 	// (index sequence, view revision) they were computed from. Both counters
 	// walk the whole index, and they are recomputed after EVERY round and by

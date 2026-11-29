@@ -13,7 +13,7 @@ import (
 func multiBlockContent(size int) string {
 	buf := make([]byte, size)
 	for i := range buf {
-		buf[i] = byte('a' + (i%26))
+		buf[i] = byte('a' + (i % 26))
 	}
 	return string(buf)
 }

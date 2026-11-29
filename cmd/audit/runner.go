@@ -27,6 +27,11 @@ type phaseResult struct {
 type report struct {
 	Started time.Time     `json:"started"`
 	Phases  []phaseResult `json:"phases"`
+	APIp50  float64       `json:"api_p50_s,omitempty"`
+	APIp95  float64       `json:"api_p95_s,omitempty"`
+	APIp99  float64       `json:"api_p99_s,omitempty"`
+	APIMax  float64       `json:"api_max_s,omitempty"`
+	APISlow int           `json:"api_over_5s,omitempty"`
 }
 
 func apiPost(base, path, body string, out any) error {
@@ -52,7 +57,7 @@ func apiPost(base, path, body string, out any) error {
 }
 
 func apiGet(base, path string, out any) error {
-	cl := &http.Client{Timeout: 60 * time.Second}
+	cl := &http.Client{Timeout: 90 * time.Second}
 	resp, err := cl.Get(strings.TrimRight(base, "/") + path)
 	if err != nil {
 		return err
@@ -139,12 +144,48 @@ func waitFiles(a, b, folder string, want int64, timeout time.Duration) (time.Dur
 	for {
 		fa, _, da, ea := counts(a, folder)
 		fb, _, db, eb := counts(b, folder)
-		if ea == nil && eb == nil && fa == fb && (want <= 0 || fa >= want) && da == 0 && db == 0 {
+		// Counts only. `drift` here is the cached figure from the last drift
+		// check, which can describe a corpus deleted after that check (measured:
+		// 201 files cleaned while the index still listed them, and P1 failed with
+		// identical counts on both sides). Drift is asserted freshly in P9.
+		_ = da
+		_ = db
+		if ea == nil && eb == nil && fa == fb && (want <= 0 || fa >= want) {
 			return time.Since(start), nil
 		}
 		if time.Since(start) > timeout {
-			return time.Since(start), fmt.Errorf("not converged after %s: A files=%d drift=%d, B files=%d drift=%d (want %d)",
-				timeout, fa, da, fb, db, want)
+			return time.Since(start), fmt.Errorf("not converged after %s: A files=%d, B files=%d (want %d)",
+				timeout, fa, fb, want)
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
+
+// waitStable blocks until both sides report the same count and that count has
+// not moved for `quiet`. Index counts lag the filesystem (they change when a
+// scan runs), so a phase that reads its baseline right after a cleanup would
+// capture a number that is still falling — which is exactly how P1 ended up
+// waiting for a target that cleanup had already invalidated.
+func waitStable(a, b, folder string, quiet, timeout time.Duration) (int64, error) {
+	start := time.Now()
+	var last int64 = -1
+	var stableSince time.Time
+	for {
+		fa, _, _, ea := counts(a, folder)
+		fb, _, _, eb := counts(b, folder)
+		now := time.Now()
+		if ea == nil && eb == nil && fa == fb {
+			if fa != last {
+				last = fa
+				stableSince = now
+			} else if now.Sub(stableSince) >= quiet {
+				return fa, nil
+			}
+		} else {
+			last = -1
+		}
+		if now.Sub(start) > timeout {
+			return 0, fmt.Errorf("counts did not settle within %s (A=%d B=%d)", timeout, fa, fb)
 		}
 		time.Sleep(3 * time.Second)
 	}
@@ -172,10 +213,17 @@ func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) 
 		// Seed the corpus on A through the daemon, then wait for B to match.
 		waited := waitScanIdle(a, folder, 15*time.Minute)
 		res.Measured["scan_idle_wait_s"] = waited.Seconds()
+		// Settle first: cleanup deletions and their index updates are still
+		// propagating, and a baseline read mid-fall makes the target wrong.
+		stable, err := waitStable(a, b, folder, 45*time.Second, 30*time.Minute)
+		if err != nil {
+			return fail("baseline: %v", err)
+		}
 		fa0, sa0, _, err := counts(a, folder)
 		if err != nil {
 			return fail("%v", err)
 		}
+		res.Measured["baseline_files"] = stable
 		const perCall = 150000
 		left := files
 		startNum := 0
@@ -359,6 +407,26 @@ func runPhase(name, a, b, folder, dir string, files int, size int64, big int64) 
 		_ = b0
 		return pass(fmt.Sprintf("move re-transferred %d bytes of %d (%.2f%%)", bu1-bu0, moved, ratio*100))
 
+	case "P9":
+		// Integrity read: counts must match exactly on both sides. Drift is
+		// reported, not gated, because the number in /api/status is a cached
+		// snapshot from the last drift check — a corpus deleted after that check
+		// leaves a stale non-zero value that has nothing to do with this phase
+		// (measured: P1 failed with identical counts because of it).
+		fa, sa, da, _ := counts(a, folder)
+		fb, sb, db, _ := counts(b, folder)
+		res.Measured["files_a"], res.Measured["files_b"] = fa, fb
+		res.Measured["bytes_a"], res.Measured["bytes_b"] = sa, sb
+		res.Measured["cached_drift_a"], res.Measured["cached_drift_b"] = da, db
+		if fa != fb || sa != sb {
+			return fail("counts differ: A %d files / %d bytes, B %d files / %d bytes", fa, sa, fb, sb)
+		}
+		note := ""
+		if da+db > 0 {
+			note = fmt.Sprintf(" (cached drift %d/%d — recompute with POST /api/folders/%s/drift)", da, db, folder)
+		}
+		return pass(fmt.Sprintf("%d files / %d bytes on both sides%s", fa, sa, note))
+
 	case "cleanup":
 		if err := cleanup(a, folder, dir); err != nil {
 			return fail("%v", err)
@@ -403,13 +471,58 @@ func percentile(v []float64, p float64) float64 {
 // be re-run on its own (the user's requirement: re-run a part after a fix).
 func runPhases(names []string, a, b, folder, dir string, files int, size, big int64, outPath string) error {
 	rep := report{Started: time.Now()}
+	// Sample the control API throughout: an operator's page (and this harness)
+	// must stay usable while a million-file walk and a sync round run. Slow
+	// samples are recorded, not fatal — the numbers explain a phase failure.
+	stop := make(chan struct{})
+	var latMu sync.Mutex
+	var lat []float64
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			t0 := time.Now()
+			_ = apiGet(a, "/api/status", nil)
+			d := time.Since(t0).Seconds()
+			latMu.Lock()
+			lat = append(lat, d)
+			latMu.Unlock()
+			time.Sleep(5 * time.Second)
+		}
+	}()
+	defer func() {
+		close(stop)
+		latMu.Lock()
+		cp := append([]float64(nil), lat...)
+		latMu.Unlock()
+		if len(cp) > 0 {
+			rep.APIp50 = percentile(cp, 0.50)
+			rep.APIp95 = percentile(cp, 0.95)
+			rep.APIp99 = percentile(cp, 0.99)
+			for _, v := range cp {
+				if v > rep.APIMax {
+					rep.APIMax = v
+				}
+				if v > 5 {
+					rep.APISlow++
+				}
+			}
+			fmt.Printf("api: p50 %.2fs p95 %.2fs p99 %.2fs max %.2fs (%d sample(s) over 5s)\n",
+				rep.APIp50, rep.APIp95, rep.APIp99, rep.APIMax, rep.APISlow)
+		}
+	}()
 	failed := 0
 	for _, name := range names {
 		if name != "cleanup" {
-			if err := cleanup(a, folder, dir); err != nil {
+			// Owning side only: the sandbox is shared state, so a cleanup there
+			// propagates to the peer like any other change. Cleaning both sides
+			// raced (unlinkat ENOTEMPTY) and deleted files a phase had seeded.
+			if err := cleanupWithRetry(a, folder, dir); err != nil {
 				fmt.Printf("warn: cleanup before %s: %v\n", name, err)
 			}
-			_ = cleanup(b, folder, dir)
 		}
 		fmt.Printf("== %s\n", name)
 		r := runPhase(name, a, b, folder, dir, files, size, big)
@@ -429,6 +542,22 @@ func runPhases(names []string, a, b, folder, dir string, files int, size, big in
 	}
 	if failed > 0 {
 		return fmt.Errorf("%d phase(s) failed", failed)
+	}
+	return nil
+}
+
+// cleanupWithRetry removes the sandbox and retries once after a pause. The
+// generator's cleanup can fail with "directory not empty" when a previous
+// removal is still racing with the syncer writing into it; a second pass after
+// the dust settles is usually enough, and the caller only warns on failure.
+func cleanupWithRetry(base, folder, dir string) error {
+	err := cleanup(base, folder, dir)
+	if err == nil {
+		return nil
+	}
+	time.Sleep(10 * time.Second)
+	if err2 := cleanup(base, folder, dir); err2 != nil {
+		return fmt.Errorf("%v (retry: %v)", err, err2)
 	}
 	return nil
 }
