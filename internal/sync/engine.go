@@ -1321,11 +1321,10 @@ func (e *Engine) PendingDeletions() ([]string, error) {
 	if e.Direction == "send-only" {
 		return nil, nil
 	}
-	// Use the pending cache: it already classifies every name, deletions
-	// included, and is maintained incrementally. A fresh Ix.List here was a full
-	// 1.06M-row scan on EVERY round (~10 s on the live index), which is what
-	// pinned the pair at one file every 11 seconds — the same per-round cost the
-	// audit saw as "files trickling".
+	// The pending cache already classifies every name, deletions included, and
+	// is maintained incrementally; a fresh Ix.List here is a full 1.06M-row
+	// scan on EVERY round. Guarded by TestPendingDeletionsFromCache, which
+	// pins that both implementations agree.
 	if err := e.ensurePendingLocked(); err != nil {
 		return nil, err
 	}
@@ -1397,11 +1396,21 @@ func (e *Engine) PlanMoves(peerID uint64) ([]Move, error) {
 	}
 
 	// A move needs a path this peer DELETED. Without one there is nothing to
-	// pair, and the ListAll below is a full 1.06M-row scan on every round.
-	if err := e.ensurePendingLocked(); err != nil {
-		return nil, err
+	// pair, and the ListAll below is a full 1.06M-row scan on every round. The
+	// check is a scan of the in-memory views, not of the index.
+	anyDeleted := false
+	for _, view := range e.peers {
+		for _, fi := range view {
+			if fi.Deleted {
+				anyDeleted = true
+				break
+			}
+		}
+		if anyDeleted {
+			break
+		}
 	}
-	if len(e.pendingCache.dels) == 0 {
+	if !anyDeleted {
 		return nil, nil
 	}
 	// Load the live local index once (no nested queries inside callbacks).
@@ -2168,9 +2177,11 @@ func (e *Engine) ApplyDeletions(names []string, peerID uint64) (int, error) {
 	if err := e.Ix.PutBatch(tombs); err != nil {
 		return 0, err
 	}
+	tombNames := make([]string, 0, len(tombs))
 	for _, t := range tombs {
-		e.emit(events.CatApplied, events.SevInfo, t.Name, "deleted (remote)", "", peerID)
+		tombNames = append(tombNames, t.Name)
 	}
+	e.emitBatch(events.CatApplied, events.SevInfo, tombNames, "deleted (remote)", "", peerID)
 	return len(tombs), nil
 }
 
@@ -2365,6 +2376,27 @@ func (e *Engine) emit(cat events.Category, sev events.Severity, path, reason, li
 	}
 	e.pendMu.Unlock()
 	e.deliver([]*events.Event{ev})
+}
+
+// emitBatch delivers many same-reason events as ONE durable write. Each event is
+// still its own row, so history and search are unchanged; what changes is that
+// the store commits once instead of once per path. On this hardware a commit is
+// ~10 s (measured: 527 deletions emitted one "deleted (remote)" row every 11 s),
+// so a per-path emit paces a delete pass at 0.1 files/s no matter how the index
+// write is batched.
+func (e *Engine) emitBatch(cat events.Category, sev events.Severity, names []string, reason, linked string, peerID uint64) {
+	if len(names) == 0 || (e.OnEvent == nil && e.OnEvents == nil) {
+		return
+	}
+	now := time.Now()
+	batch := make([]*events.Event, 0, len(names))
+	for _, name := range names {
+		batch = append(batch, &events.Event{
+			TS: now, Folder: e.ID, Path: name, Category: cat, Severity: sev,
+			Reason: reason, Linked: linked, PeerID: peerID,
+		})
+	}
+	e.deliver(batch)
 }
 
 // deliver hands one slice of events to the configured handler: OnEvents as a

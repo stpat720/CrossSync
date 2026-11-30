@@ -33,8 +33,17 @@ func TestApplyDeletionsIsOneTransaction(t *testing.T) {
 	}
 	n.engine.SetPeerIndex(2, peer, false)
 
+	// OnEvents (the batch hook) must be used: one durable write for the whole
+	// pass, not one per path. A per-path event row cost ~11 s on the live pair.
 	emitted := map[string]int{}
-	n.engine.OnEvent = func(ev *events.Event) { emitted[ev.Path]++ }
+	batches := 0
+	n.engine.OnEvent = nil
+	n.engine.OnEvents = func(evs []*events.Event) {
+		batches++
+		for _, ev := range evs {
+			emitted[ev.Path]++
+		}
+	}
 
 	before := n.ix.WriteSeq()
 	applied, err := n.engine.ApplyDeletions(names, 2)
@@ -43,6 +52,9 @@ func TestApplyDeletionsIsOneTransaction(t *testing.T) {
 	}
 	if applied != len(names) {
 		t.Fatalf("applied %d, want %d", applied, len(names))
+	}
+	if batches != 1 {
+		t.Fatalf("event batches = %d, want 1 (one durable write for the pass)", batches)
 	}
 	if got := n.ix.WriteSeq() - before; got != 1 {
 		t.Fatalf("index transactions = %d, want 1 (batched): a per-file commit is the 11 s/file bug", got)
