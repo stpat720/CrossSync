@@ -127,11 +127,25 @@ func Open(path, folderID string) (*Index, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path)
+	// busy_timeout is a PER-CONNECTION pragma, and the pool below hands out
+	// more than one, so it is requested in the DSN (modernc applies _pragma
+	// to every new connection). 60 s, not 10: one commit on the live 1.06M-row
+	// index costs ~8-11 s (measured), so a writer that waits behind two of them
+	// would otherwise give up with SQLITE_BUSY.
+	dsn := "file:" + filepath.ToSlash(path) + "?_pragma=busy_timeout(60000)&_pragma=journal_mode(WAL)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
+	// A pool of readers over WAL, NOT one connection. With a single connection
+	// every read queues behind whatever full scan is running (a 1.06M-row
+	// List/ListAll holds it for minutes), so the sync planner could not even
+	// read the index while a walk applied - the live pair sat with a round
+	// "running" for hours, counts 500 files apart, and every fold looked like a
+	// wedge. WAL lets readers share the file; SQLite still serialises writers
+	// itself, and busy_timeout (above) covers the wait.
+	db.SetMaxOpenConns(6)
+	db.SetMaxIdleConns(6)
 	ix := &Index{db: db, path: path, folderID: folderID}
 	if err := ix.init(); err != nil {
 		_ = db.Close()
