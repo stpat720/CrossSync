@@ -564,7 +564,7 @@ func percentile(v []float64, p float64) float64 {
 
 // runPhases runs the named phases in order, cleaning before each so a phase can
 // be re-run on its own (the user's requirement: re-run a part after a fix).
-func runPhases(names []string, a, b, folder, dir, aRoot string, files int, size, big int64, outPath string) error {
+func runPhases(names []string, a, b, folder, dir, aRoot string, files int, size, big int64, outPath string, clean bool) error {
 	rep := report{Started: time.Now()}
 	// Sample the control API throughout: an operator's page (and this harness)
 	// must stay usable while a million-file walk and a sync round run. Slow
@@ -614,8 +614,14 @@ func runPhases(names []string, a, b, folder, dir, aRoot string, files int, size,
 	// previous one's deletions to propagate — on this share that is a walk per
 	// cleanup, and a baseline read while the counts were still moving (measured:
 	// P4 waited 30 minutes for B to apply deletions it had not received yet).
-	if err := cleanupSide(aRoot, a, folder, dir); err != nil {
-		fmt.Printf("warn: cleanup at start: %v\n", err)
+	// Cleanup is OPT-IN: deleting a previous run's corpus makes the pair
+	// apply hundreds of deletions while the next phase measures its baseline
+	// (measured: A fell by 220 files mid-P1 when the start cleanup landed).
+	// Each run has its own sandbox, so an old one is harmless.
+	if clean {
+		if err := cleanupSide(aRoot, a, folder, dir); err != nil {
+			fmt.Printf("warn: cleanup: %v\n", err)
+		}
 	}
 	// Each run gets its OWN sandbox. A leftover from a previous run used to break
 	// the next one in ways that look like product bugs: P6 failed with "rename

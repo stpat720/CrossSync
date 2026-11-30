@@ -129,6 +129,7 @@ func main() {
 		size := fs.Int64("size", 1024, "bytes per small file")
 		big := fs.Int64("big", 0, "one large file of this many bytes (P1)")
 		out := fs.String("out", "audit-report.json", "report file")
+		clean := fs.Bool("clean", false, "delete the previous sandbox first (opt-in: its deletions move the baseline)")
 		_ = fs.Parse(args)
 		if *a == "" || *b == "" || *folder == "" {
 			fatal("run: -a, -b and -folder are required")
@@ -142,7 +143,7 @@ func main() {
 				list = append(list, p)
 			}
 		}
-		if err := runPhases(list, *a, *b, *folder, *dir, *aRoot, *files, *size, *big, *out); err != nil {
+		if err := runPhases(list, *a, *b, *folder, *dir, *aRoot, *files, *size, *big, *out, *clean); err != nil {
 			fatal("run: %v", err)
 		}
 	case "cleanup":
