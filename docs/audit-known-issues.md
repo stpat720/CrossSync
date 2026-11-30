@@ -17,19 +17,31 @@ time. Consequences:
 it globally. The watcher is supposed to cover changes between walks — see the
 next item for why it currently does not.
 
-## 2. The watcher does not see writes made through SMB on this share
+## 2. The watcher is RUNNING, and still sees nothing on this share
 
-Measured: one file written to `\\TOWER\assets` at 18:44:58 while a walk was at
-931,776 entries. The walk had already passed the root, so it could not see the
-file; **no scoped pass fired** (`scoped.passes` stayed at 11, `scoped.running`
-false) and the index did not change. The change was only picked up by the next
+Measured (Tower container log): `watcher: watching /mnt/user/assets (108391 dirs)`,
+`fs.inotify.max_user_watches = 524288`, `max_user_instances = 128`, and no
+fsnotify errors. The watches are fine — Unraid's shfs simply does not deliver
+inotify events for a write that arrives over SMB, so the handler never fires.
+
+Measured the same day: one file written to `\\TOWER\assets` at 18:44:58 produced
+no scoped pass (`scoped.passes` stayed at 11, `scoped.running` false) and no index
+change while a walk was running past it. The change was only picked up by the next
 full walk.
 
-Cause (to confirm): the daemon watches `/mnt/user/assets`, a shfs/FUSE mount, and
-inotify events from a write that arrives through SMB → shfs → disk are not
-delivered to a watcher on the FUSE mount. `watchers.go` already calls watchers an
-optimisation ("a watcher that cannot start is logged"), so this is a known
-degradation, not a crash — but it means **every change waits for a walk**.
+## 2b. What detection therefore costs
+
+The metadata walk runs at **1,354 entries/s** (Tower: 252,864 → 496,640 in 180 s),
+so a 1.17M-entry pass is **~14 minutes**, and `scan.full_interval` (3 min) means
+the folder walks almost continuously. That is the detection clock for every change
+made over SMB: 14–30 minutes, and the same number bounds the audit's phases.
+
+A directory-only mtime poll would cost roughly 108k stats at the same rate (~80 s
+per pass), i.e. detection in ~2–3 minutes: better, but not "seconds". The change
+that actually gets to seconds is walking directories in parallel (8 walkers at
+~1,350 entries/s each would make a full pass 2–4 minutes and a dir-only poll ~10 s),
+or finding a change source that works on shfs.
+
 
 **Fix options when allowed:**
 1. config: shorten the interval (cheap, but reintroduces the load in item 1);
