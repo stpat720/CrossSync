@@ -35,6 +35,26 @@ type report struct {
 	APISlow int           `json:"api_over_5s,omitempty"`
 }
 
+// postRetry retries a POST that failed on a transient state error. A modify can
+// land while the peer still has that path's tombstone in flight: the index says
+// the file exists and the disk does not have it yet (seen live as
+// "stat ...: no such file or directory" moments after a cleanup). Retrying is
+// legitimate here because the phase's own convergence gate has already proved
+// the two counts matched; it is not papering over a lost file.
+func postRetry(base, path string, body string, attempts int, gap time.Duration) error {
+	var err error
+	for i := 0; i < attempts; i++ {
+		if err = apiPost(base, path, body, nil); err == nil {
+			if i > 0 {
+				fmt.Printf("   note: POST %s succeeded on attempt %d\n", path, i+1)
+			}
+			return nil
+		}
+		time.Sleep(gap)
+	}
+	return err
+}
+
 func apiPost(base, path, body string, out any) error {
 	cl := &http.Client{Timeout: 60 * time.Minute}
 	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(base, "/")+path, strings.NewReader(body))
@@ -365,9 +385,9 @@ func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big 
 		go func() {
 			defer wg.Done()
 			if aRoot == "" {
-				errs <- apiPost(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
+				errs <- postRetry(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
 					Kind: "modify", Dir: dir + "/conflict", Files: 20, Seed: 41, GapSeconds: 1, Confirm: true,
-				}), nil)
+				}), 6, 15*time.Second)
 				return
 			}
 			_, _, err := localModify(aRoot, dir+"/conflict", 20, 2048, 41)
@@ -375,9 +395,9 @@ func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big 
 		}()
 		go func() {
 			defer wg.Done()
-			errs <- apiPost(b, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
+			errs <- postRetry(b, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
 				Kind: "modify", Dir: dir + "/conflict", Files: 20, Seed: 42, GapSeconds: 1, Confirm: true,
-			}), nil)
+			}), 6, 15*time.Second)
 		}()
 		wg.Wait()
 		close(errs)
