@@ -72,6 +72,33 @@ type Index struct {
 	indexID  string       // cached; generated and persisted on first use
 	hookMu   sync.RWMutex
 	hook     func(string) // see SetWriteHook
+	// Prepared statements for the two calls every walk makes per entry. With a
+	// plain db.QueryRow/Exec, database/sql prepares, executes and closes a
+	// statement on EVERY call; a 1.17M-entry walk therefore pays 1.17M
+	// prepare/close cycles (~0.7 ms each here) while the filesystem walk itself
+	// takes 36 s. Prepared once, the same walk is bounded by the lookups.
+	stmtMu  sync.Mutex
+	getStmt *sql.Stmt
+	putStmt *sql.Stmt
+}
+
+const selectFileCols = `SELECT name,size,modified_s,modified_ns,mode,type,deleted,invalid,version,sequence,block_size,blocks FROM files WHERE name=?`
+
+// prepared returns the named statement, preparing it on first use. database/sql
+// keeps one server-side statement per connection, so this is safe with the read
+// pool and takes effect on every connection it hands out.
+func (ix *Index) prepared(slot **sql.Stmt, query string) (*sql.Stmt, error) {
+	ix.stmtMu.Lock()
+	defer ix.stmtMu.Unlock()
+	if *slot != nil {
+		return *slot, nil
+	}
+	st, err := ix.db.Prepare(query)
+	if err != nil {
+		return nil, err
+	}
+	*slot = st
+	return st, nil
 }
 
 // schemaVersion is the index layout this binary understands. The value lives in
@@ -132,7 +159,12 @@ func Open(path, folderID string) (*Index, error) {
 	// to every new connection). 60 s, not 10: one commit on the live 1.06M-row
 	// index costs ~8-11 s (measured), so a writer that waits behind two of them
 	// would otherwise give up with SQLITE_BUSY.
-	dsn := "file:" + filepath.ToSlash(path) + "?_pragma=busy_timeout(60000)&_pragma=journal_mode(WAL)"
+	// cache_size is per connection and this index is gigabytes, so the default
+	// 2 MB cache thrashes on every walk (a point lookup then costs a page read
+	// each). 64 MB per connection keeps the b-tree interior and the hot leaf
+	// pages resident across a 1.17M-entry pass.
+	dsn := "file:" + filepath.ToSlash(path) +
+		"?_pragma=busy_timeout(60000)&_pragma=journal_mode(WAL)&_pragma=cache_size(-65536)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -219,7 +251,19 @@ func (ix *Index) init() error {
 }
 
 // Close closes the database.
-func (ix *Index) Close() error { return ix.db.Close() }
+func (ix *Index) Close() error {
+	ix.stmtMu.Lock()
+	if ix.getStmt != nil {
+		_ = ix.getStmt.Close()
+		ix.getStmt = nil
+	}
+	if ix.putStmt != nil {
+		_ = ix.putStmt.Close()
+		ix.putStmt = nil
+	}
+	ix.stmtMu.Unlock()
+	return ix.db.Close()
+}
 
 // SetWriteHook installs a callback invoked with the name of every entry put,
 // batched, seeded or deleted. The engine uses it to keep the pending lists
@@ -382,6 +426,17 @@ func (ix *Index) IndexID() (string, error) {
 	return id, nil
 }
 
+const upsertFileSQL = `
+		INSERT INTO files(name,size,modified_s,modified_ns,mode,type,deleted,invalid,version,sequence,block_size,blocks)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(name) DO UPDATE SET
+			size=excluded.size, modified_s=excluded.modified_s,
+			modified_ns=excluded.modified_ns, mode=excluded.mode,
+			type=excluded.type, deleted=excluded.deleted,
+			invalid=excluded.invalid, version=excluded.version,
+			sequence=excluded.sequence, block_size=excluded.block_size,
+			blocks=excluded.blocks`
+
 // Put upserts a FileInfo. If fi.Sequence is 0 a new sequence is allocated.
 func (ix *Index) Put(fi *FileInfo) error {
 	defer ix.writes.Add(1)
@@ -394,16 +449,11 @@ func (ix *Index) Put(fi *FileInfo) error {
 	if err != nil {
 		return err
 	}
-	_, err = ix.db.Exec(`
-		INSERT INTO files(name,size,modified_s,modified_ns,mode,type,deleted,invalid,version,sequence,block_size,blocks)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(name) DO UPDATE SET
-			size=excluded.size, modified_s=excluded.modified_s,
-			modified_ns=excluded.modified_ns, mode=excluded.mode,
-			type=excluded.type, deleted=excluded.deleted,
-			invalid=excluded.invalid, version=excluded.version,
-			sequence=excluded.sequence, block_size=excluded.block_size,
-			blocks=excluded.blocks`,
+	st, serr := ix.prepared(&ix.putStmt, upsertFileSQL)
+	if serr != nil {
+		return serr
+	}
+	_, err = st.Exec(
 		fi.Name, fi.Size, fi.ModifiedS, fi.ModifiedNs, fi.Mode,
 		int(fi.Type), boolInt(fi.Deleted), boolInt(fi.Invalid),
 		string(ver), fi.Sequence, fi.BlockSize, hash.Flatten(fi.Blocks))
@@ -529,7 +579,11 @@ func (ix *Index) SeedBulk(files []*FileInfo) error {
 
 // Get returns the indexed entry for name, or (nil,false,nil) if absent.
 func (ix *Index) Get(name string) (*FileInfo, bool, error) {
-	row := ix.db.QueryRow(`SELECT name,size,modified_s,modified_ns,mode,type,deleted,invalid,version,sequence,block_size,blocks FROM files WHERE name=?`, name)
+	st, err := ix.prepared(&ix.getStmt, selectFileCols)
+	if err != nil {
+		return nil, false, err
+	}
+	row := st.QueryRow(name)
 	fi := &FileInfo{}
 	var ver string
 	var deleted, invalid int
