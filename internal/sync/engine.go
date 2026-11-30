@@ -2096,6 +2096,69 @@ func (e *Engine) ApplyDeletion(name string, peerID uint64) error {
 	return err
 }
 
+// ApplyDeletions applies many peer tombstones as ONE index transaction.
+//
+// Measured cost of the per-file path: each tombstone is its own SQLite WAL
+// commit, ~8-11 s on the live 1.06M-row index, so a 500-file delete took 90
+// minutes (one "deleted (remote)" event every 11 s) and a 100k-file cleanup
+// would take days. The pull path batches its entries for exactly this reason;
+// deletions did not.
+func (e *Engine) ApplyDeletions(names []string, peerID uint64) (int, error) {
+	var tombs []*index.FileInfo
+	for _, name := range names {
+		plan, err := e.PlanOverwrite(name)
+		if err != nil {
+			e.Logf("delete %s: plan: %v", name, err)
+			continue
+		}
+		plan.PeerID = peerID
+		if cur, ok, gerr := e.Ix.Get(name); gerr == nil && ok && cur.Deleted && plan.Delete {
+			continue // already tombstoned (a directory delete already took it)
+		}
+		if _, err := e.Execute(plan); err != nil {
+			e.Logf("delete %s: %v", name, err)
+			continue
+		}
+		abs := e.abs(name)
+		if plan.Global.Type == index.TypeDirectory {
+			kept, kerr := e.deleteDeletedChildren(name, peerID, false)
+			if kerr != nil {
+				e.Logf("delete %s: children: %v", name, kerr)
+				continue
+			}
+			if kept > 0 {
+				e.noteKeptDir(name, fmt.Errorf("%d local entr(y/ies) the peer did not delete", kept))
+				continue
+			}
+			if rerr := os.Remove(abs); rerr != nil && !os.IsNotExist(rerr) {
+				e.noteKeptDir(name, rerr)
+				continue
+			}
+			e.clearKeptDir(name)
+		} else {
+			_ = os.Remove(abs)
+		}
+		cur, ok, _ := e.Ix.Get(name)
+		var nv version.Vector
+		if ok {
+			nv = cur.Version.Bump(e.NodeID)
+		} else {
+			nv = version.New().Bump(e.NodeID)
+		}
+		tombs = append(tombs, &index.FileInfo{Name: name, Deleted: true, Version: nv})
+	}
+	if len(tombs) == 0 {
+		return 0, nil
+	}
+	if err := e.Ix.PutBatch(tombs); err != nil {
+		return 0, err
+	}
+	for _, t := range tombs {
+		e.emit(events.CatApplied, events.SevInfo, t.Name, "deleted (remote)", "", peerID)
+	}
+	return len(tombs), nil
+}
+
 // ApplyDeletionHeld applies a global tombstone exactly like ApplyDeletion —
 // the deletion still propagates as a normal deletion — but the local copy is
 // moved into the folder's hold area instead of being unlinked, so the operator

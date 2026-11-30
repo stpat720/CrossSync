@@ -337,9 +337,11 @@ func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big 
 		// Concurrent edit: both sides modify the same paths from the same base.
 		// A modify on each side advances its own vector, so the two are
 		// concurrent by construction (different seeds => different content).
-		base, _, _, err := counts(a, folder)
+		// Let the folder settle first: a baseline read while counts are moving
+		// makes the target wrong before the phase even starts.
+		base, err := waitStable(a, b, folder, 45*time.Second, 45*time.Minute)
 		if err != nil {
-			return fail("%v", err)
+			return fail("baseline: %v", err)
 		}
 		if aRoot != "" {
 			if _, _, err := localSeed(aRoot, dir+"/conflict", 20, 2048, 950000, 31); err != nil {
@@ -352,7 +354,7 @@ func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big 
 		}
 		// Both sides must hold the SAME base before the edit, or the "concurrent"
 		// modify is just one side writing files the other never had.
-		if _, err := waitFiles(a, b, folder, base+20, 30*time.Minute); err != nil {
+		if _, err := waitFiles(a, b, folder, base+20, 60*time.Minute); err != nil {
 			return fail("converge before edit: %v", err)
 		}
 		var wg sync.WaitGroup
@@ -413,9 +415,9 @@ func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big 
 		if err != nil {
 			return fail("%v", err)
 		}
-		startCount, _, _, err := counts(a, folder)
+		startCount, err := waitStable(a, b, folder, 45*time.Second, 45*time.Minute)
 		if err != nil {
-			return fail("%v", err)
+			return fail("baseline: %v", err)
 		}
 		if aRoot != "" {
 			if _, _, err := localSeed(aRoot, dir+"/moves/src", 500, 1024, 960000, 51); err != nil {
@@ -426,7 +428,7 @@ func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big 
 		}), nil); err != nil {
 			return fail("seed: %v", err)
 		}
-		if _, err := waitFiles(a, b, folder, startCount+500, 30*time.Minute); err != nil {
+		if _, err := waitFiles(a, b, folder, startCount+500, 60*time.Minute); err != nil {
 			return fail("converge before move: %v", err)
 		}
 		bu0 := bytesUp(a, folder)
@@ -440,7 +442,7 @@ func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big 
 		}), nil); err != nil {
 			return fail("rename: %v", err)
 		}
-		if _, err := waitFiles(a, b, folder, startCount+500, 30*time.Minute); err != nil {
+		if _, err := waitFiles(a, b, folder, startCount+500, 60*time.Minute); err != nil {
 			return fail("converge after move: %v", err)
 		}
 		bu1 := bytesUp(a, folder)
@@ -561,18 +563,19 @@ func runPhases(names []string, a, b, folder, dir, aRoot string, files int, size,
 				rep.APIp50, rep.APIp95, rep.APIp99, rep.APIMax, rep.APISlow)
 		}
 	}()
+	// The sandbox is cleaned ONCE for the run; each phase then uses its own
+	// subdirectory. Cleaning between phases made every phase wait for the
+	// previous one's deletions to propagate — on this share that is a walk per
+	// cleanup, and a baseline read while the counts were still moving (measured:
+	// P4 waited 30 minutes for B to apply deletions it had not received yet).
+	if err := cleanupSide(aRoot, a, folder, dir); err != nil {
+		fmt.Printf("warn: cleanup at start: %v\n", err)
+	}
 	failed := 0
 	for _, name := range names {
-		if name != "cleanup" {
-			// Owning side only: the sandbox is shared state, so a cleanup there
-			// propagates to the peer like any other change. Cleaning both sides
-			// raced (unlinkat ENOTEMPTY) and deleted files a phase had seeded.
-			if err := cleanupWithRetry(a, folder, dir); err != nil {
-				fmt.Printf("warn: cleanup before %s: %v\n", name, err)
-			}
-		}
-		fmt.Printf("== %s\n", name)
-		r := runPhase(name, a, b, folder, dir, aRoot, files, size, big)
+		phaseDir := dir + "/" + strings.ToLower(name)
+		fmt.Printf("== %s (%s)\n", name, phaseDir)
+		r := runPhase(name, a, b, folder, phaseDir, aRoot, files, size, big)
 		status := "PASS"
 		if !r.Passed {
 			status = "FAIL"

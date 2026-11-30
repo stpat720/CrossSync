@@ -930,6 +930,19 @@ func (n *Node) planFolderPull(conn *transfer.Conn, id string) (*folderTurn, erro
 		// stand down and its error event clears.
 		n.clearDeletionGuard(id)
 	}
+	// Apply the plain deletions HERE, as one index transaction, instead of
+	// letting the pull batch apply them one name at a time: each per-file apply
+	// is its own WAL commit (~8-11 s on this index), which made a 500-file
+	// delete take 90 minutes. Names already tombstoned are skipped, so the
+	// batch's own delete branch stays a cheap no-op if it ever sees one again.
+	if !softHold && len(dels) > 0 {
+		if applied, derr := f.Engine.ApplyDeletions(dels, conn.PeerID); derr != nil {
+			n.Logf("folder %s: applying %d deletion(s): %v", id, len(dels), derr)
+		} else if applied > 0 {
+			n.Logf("folder %s: applied %d deletion(s) in one transaction", id, applied)
+		}
+	}
+
 	// Mass-change signal (non-blocking): a session that rewrites most
 	// of the folder after a prior completed sync is a heads-up (rename /
 	// format shift / migration), never a silent surprise.

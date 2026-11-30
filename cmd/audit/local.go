@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 // Local corpus building: write files straight to the share over SMB instead of
@@ -108,12 +107,4 @@ func localModify(root, rel string, files int, size int64, seed int64) (int, int6
 		bytes += size
 	}
 	return n, bytes, nil
-}
-
-// touchMtime gives a freshly written file a stable mtime a moment in the past,
-// so the settle gate can clear without waiting a full quiet window for the write
-// itself to finish.
-func touchMtime(p string, back time.Duration) {
-	t := time.Now().Add(-back)
-	_ = os.Chtimes(p, t, t)
 }
