@@ -1321,16 +1321,23 @@ func (e *Engine) PendingDeletions() ([]string, error) {
 	if e.Direction == "send-only" {
 		return nil, nil
 	}
+	// Use the pending cache: it already classifies every name, deletions
+	// included, and is maintained incrementally. A fresh Ix.List here was a full
+	// 1.06M-row scan on EVERY round (~10 s on the live index), which is what
+	// pinned the pair at one file every 11 seconds — the same per-round cost the
+	// audit saw as "files trickling".
+	if err := e.ensurePendingLocked(); err != nil {
+		return nil, err
+	}
 	var names []string
 	localMap := map[string]*index.FileInfo{}
-	if err := e.Ix.List(func(fi *index.FileInfo) error {
-		if !fi.Deleted {
-			names = append(names, fi.Name)
-			localMap[fi.Name] = fi
+	for _, name := range e.pendingCache.dels {
+		fi, ok, err := e.Ix.Get(name)
+		if err != nil || !ok || fi.Deleted {
+			continue
 		}
-		return nil
-	}); err != nil {
-		return nil, err
+		names = append(names, name)
+		localMap[name] = fi
 	}
 	var out []string
 	for _, name := range names {
@@ -1389,6 +1396,14 @@ func (e *Engine) PlanMoves(peerID uint64) ([]Move, error) {
 		return nil, nil
 	}
 
+	// A move needs a path this peer DELETED. Without one there is nothing to
+	// pair, and the ListAll below is a full 1.06M-row scan on every round.
+	if err := e.ensurePendingLocked(); err != nil {
+		return nil, err
+	}
+	if len(e.pendingCache.dels) == 0 {
+		return nil, nil
+	}
 	// Load the live local index once (no nested queries inside callbacks).
 	localMap := map[string]*index.FileInfo{}
 	if err := e.Ix.ListAll(func(fi *index.FileInfo) error {
