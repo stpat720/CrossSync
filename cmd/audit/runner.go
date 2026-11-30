@@ -260,6 +260,7 @@ func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big 
 			return fail("%v", err)
 		}
 		res.Measured["baseline_files"] = stable
+		var seeded int64
 		if aRoot != "" {
 			// Fast path: a plain write to the share. No folder lock, so no walk
 			// to wait for (the API path costs up to one full walk per call).
@@ -267,7 +268,8 @@ func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big 
 			if err != nil {
 				return fail("local seed: %v", err)
 			}
-			res.Measured["seeded_files"], res.Measured["seeded_bytes"] = n, b
+			seeded = int64(n)
+			res.Measured["seeded_bytes"] = b
 			if big > 0 {
 				bigDir := filepath.Join(aRoot, filepath.FromSlash(dir+"/big"))
 				if err := os.MkdirAll(bigDir, 0o755); err != nil {
@@ -292,6 +294,7 @@ func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big 
 				}), &r); err != nil {
 					return fail("seed: %v", err)
 				}
+				seeded += int64(r.Files)
 				left -= n
 				startNum += n
 			}
@@ -310,7 +313,15 @@ func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big 
 		// returns immediately (they are equal before anything is indexed) and
 		// declares convergence that has not happened.
 		_ = apiPost(a, "/api/folders/"+folder+"/rescan", "{}", nil)
-		want := fa0 + int64(files)
+		// Target the count the daemon actually WROTE, not the one we asked for.
+		// Measured: a run requested 500, the daemon wrote 200 (confirmed on
+		// disk), and the phase then waited three hours for a number that could
+		// never arrive.
+		if seeded <= 0 {
+			seeded = int64(files)
+		}
+		res.Measured["seeded_files"] = seeded
+		want := fa0 + seeded
 		if big > 0 {
 			want++
 		}
@@ -606,6 +617,13 @@ func runPhases(names []string, a, b, folder, dir, aRoot string, files int, size,
 	if err := cleanupSide(aRoot, a, folder, dir); err != nil {
 		fmt.Printf("warn: cleanup at start: %v\n", err)
 	}
+	// Each run gets its OWN sandbox. A leftover from a previous run used to break
+	// the next one in ways that look like product bugs: P6 failed with "rename
+	// target already exists" and P4 with "stat: no such file" because a half
+	// deleted tree from the run before was still on disk (shfs answers ENOTEMPTY
+	// for a directory whose entries it has not finished unlinking). A unique run
+	// id makes any leftover harmless; the cleanup above is then housekeeping.
+	dir = fmt.Sprintf("%s/r%s", dir, time.Now().Format("0102-150405"))
 	failed := 0
 	for _, name := range names {
 		phaseDir := dir + "/" + strings.ToLower(name)
