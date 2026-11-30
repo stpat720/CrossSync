@@ -160,9 +160,24 @@ func mustJSON(v any) string {
 }
 
 // waitFiles polls until both sides report the same file count and no drift.
+// nudgeScan asks a node to walk its folder now. The daemon's own safety net is
+// 12x the last walk duration (clamped to full_interval..full_max), so on a folder
+// this size a change made over SMB is otherwise discovered 30 minutes later —
+// measured: P1 seeded 20 files and A's index did not move for three hours while
+// the phases waited. The audit is testing sync, not the scan cadence, so it asks
+// for the walk instead of waiting for the scheduler to get round to it.
+func nudgeScan(base, folder string) {
+	_ = apiPost(base, "/api/folders/"+folder+"/rescan", `{"wait":false}`, nil)
+}
+
 func waitFiles(a, b, folder string, want int64, timeout time.Duration) (time.Duration, error) {
 	start := time.Now()
+	lastNudge := time.Time{}
 	for {
+		if time.Since(lastNudge) > 90*time.Second {
+			nudgeScan(a, folder)
+			lastNudge = time.Now()
+		}
 		fa, _, da, ea := counts(a, folder)
 		fb, _, db, eb := counts(b, folder)
 		// Counts only. `drift` here is the cached figure from the last drift
