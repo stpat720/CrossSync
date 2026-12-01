@@ -659,16 +659,26 @@ func runPhases(names []string, a, b, folder, dir, aRoot string, files int, size,
 // generator's cleanup can fail with "directory not empty" when a previous
 // removal is still racing with the syncer writing into it; a second pass after
 // the dust settles is usually enough, and the caller only warns on failure.
+// cleanupWithRetry removes the sandbox in repeated passes. shfs answers
+// ENOTEMPTY for a directory whose entries it has not finished unlinking, so one
+// pass reliably leaves a skeleton behind; each pass deletes what it can, and the
+// next one removes the rest. Eight attempts with a short gap is enough for a
+// 1,500-file sandbox on this share.
 func cleanupWithRetry(base, folder, dir string) error {
-	err := cleanup(base, folder, dir)
-	if err == nil {
-		return nil
+	var last error
+	for i := 0; i < 8; i++ {
+		if err := cleanup(base, folder, dir); err == nil {
+			if i > 0 {
+				fmt.Printf("cleanup %s: clear after %d pass(es)\n", dir, i+1)
+			}
+			return nil
+		} else {
+			last = err
+			fmt.Printf("cleanup %s: pass %d: %v\n", dir, i+1, err)
+		}
+		time.Sleep(5 * time.Second)
 	}
-	time.Sleep(10 * time.Second)
-	if err2 := cleanup(base, folder, dir); err2 != nil {
-		return fmt.Errorf("%v (retry: %v)", err, err2)
-	}
-	return nil
+	return fmt.Errorf("%w (after 8 passes)", last)
 }
 
 // cleanupSide removes the sandbox, preferring the mounted share. A local removal

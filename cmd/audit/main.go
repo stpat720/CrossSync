@@ -156,7 +156,7 @@ func main() {
 		if *a == "" || *folder == "" {
 			fatal("cleanup: -a and -folder are required")
 		}
-		if err := cleanup(*a, *folder, *dir); err != nil {
+		if err := cleanupWithRetry(*a, *folder, *dir); err != nil {
 			fatal("cleanup: %v", err)
 		}
 		if *b != "" {
