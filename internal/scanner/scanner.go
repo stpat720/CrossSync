@@ -743,12 +743,21 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 			// no mtime-only or size-only exception.
 			count, first = prev.Count+1, prev.First
 		}
+		// A file whose OWN mtime is already older than the quiet window cannot
+		// be mid-copy: a writer still working on it stamps a fresh mtime. Such a
+		// file is promoted on the FIRST observation, which is what makes a bulk
+		// import (a restored backup, an rsync -a tree, a render output folder)
+		// index in one pass instead of waiting for a second scan. Measured
+		// before this: 500 files written with an old mtime took ~5 minutes and
+		// two scoped passes to appear, purely because the gate counted
+		// observations instead of reading the file's age.
+		aged := s.settleSeconds > 0 && mtS <= now-int64(s.settleSeconds)
 		// Hold while EITHER the observation count is short OR the quiet window
 		// has not elapsed. The window is the part that matters now that scans can
 		// be triggered by change events: without it, two scans 50 ms apart would
 		// "agree" about a file that is still being written.
 		windowOpen := s.settleScans > 1 && s.settleSeconds > 0 && now-first < int64(s.settleSeconds)
-		if count < s.settleScans || windowOpen {
+		if !aged && (count < s.settleScans || windowOpen) {
 			nextSettle[relSlash] = index.SettleState{Size: sz, ModS: mtS, ModNs: mtNs, Count: count, First: first}
 			inFlight = append(inFlight, InFlight{Name: relSlash, Size: sz, Since: first, Scans: count})
 			return nil // indexed, NOT hashed, NOT advertised
