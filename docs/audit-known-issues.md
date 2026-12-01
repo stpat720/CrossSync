@@ -80,3 +80,24 @@ Impact: wasted space and a sandbox that cannot be cleaned; a real folder delete
 from the peer has the same shape. Worth fixing by closing read handles before
 unlinking (or by unlinking only after the handle is released) and by treating
 `.fuse_hidden` as a transient name the scan ignores.
+
+## 5. Additions are detected in seconds; deleting a whole DIRECTORY waits for a walk
+
+Measured after the settle-age fix: 100 files written in one go were indexed in
+**84 s**, and the scoped pass started **5 s** after the write. Deleting the same
+tree behaves differently — the 600 files stayed in Tower's index for the whole
+walk cycle (Tower was still counting 1,061,617 while NAS had 1,061,017, for
+20+ minutes).
+
+Cause: a scoped pass walks its scope roots. When the event is "this directory is
+gone", the root does not exist, so `WalkDir` returns ErrNotExist and the pass
+observes nothing — it cannot report anything as missing. `confirmDeletions` would
+happily confirm an in-scope path that was observed absent, but nothing observed
+it. Only a full walk, which lists the parent, sees the children are gone.
+
+**Fix when allowed:** when a scope root is absent, feed every index entry under
+that prefix into the same confirmation gate (deletionScans misses, inScope,
+unsettled keys), so a directory delete is confirmed by the events that describe
+it instead of waiting for the next walk. Everything else in the gate already
+handles scoped passes correctly (`confirmDeletions` preserves out-of-scope
+confirmations), so this is a bounded change.
