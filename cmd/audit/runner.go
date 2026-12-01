@@ -412,7 +412,7 @@ func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big 
 			defer wg.Done()
 			if aRoot == "" {
 				errs <- postRetry(a, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
-					Kind: "modify", Dir: dir + "/conflict", Files: 20, Seed: 41, GapSeconds: 1, Confirm: true,
+					Kind: "modify", Dir: dir + "/conflict", Files: 20, Seed: 41, StartAt: 950000, GapSeconds: 1, Confirm: true,
 				}), 6, 15*time.Second)
 				return
 			}
@@ -422,7 +422,7 @@ func runPhase(name, a, b, folder, dir, aRoot string, files int, size int64, big 
 		go func() {
 			defer wg.Done()
 			errs <- postRetry(b, "/api/folders/"+folder+"/testdata", mustJSON(testgenSpec{
-				Kind: "modify", Dir: dir + "/conflict", Files: 20, Seed: 42, GapSeconds: 1, Confirm: true,
+				Kind: "modify", Dir: dir + "/conflict", Files: 20, Seed: 42, StartAt: 950000, GapSeconds: 1, Confirm: true,
 			}), 6, 15*time.Second)
 		}()
 		wg.Wait()
