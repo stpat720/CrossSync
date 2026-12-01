@@ -60,3 +60,23 @@ P3 (detection latency) cannot pass on this deployment: with no watcher events,
 detection latency is "time until the next full walk" — up to 30 minutes. The
 gate stays at 20 s and P3 stays FAILING until item 2 is fixed; that failure is
 the measurement, not a defect in the harness.
+
+## 4. The daemon holds handles on paths it unlinks, and shfs turns that into `.fuse_hidden` files
+
+Found while cleaning the audit sandbox: `testdata/r1130-225203/p6/moves/dst` could
+not be removed by eight consecutive delete passes — every one answered
+`unlinkat ...: directory not empty` — and the directory contained only
+`.fuse_hidden…` entries (1 KB each, the corpus files' size). Those are the kernel's
+artifacts for a file that was unlinked while a process still had it open: the name
+is gone from the user's view, the space is not, and `rmdir` fails until the last
+handle closes.
+
+`docker restart CrossSync` on Tower made the directory empty immediately, which
+identifies the daemon as the holder. So a delete pass (or a serve/hash pass racing
+one) leaves handles behind on this share, and any directory that contained one of
+those files becomes permanently unremovable until a restart.
+
+Impact: wasted space and a sandbox that cannot be cleaned; a real folder delete
+from the peer has the same shape. Worth fixing by closing read handles before
+unlinking (or by unlinking only after the handle is released) and by treating
+`.fuse_hidden` as a transient name the scan ignores.
