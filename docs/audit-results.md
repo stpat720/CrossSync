@@ -61,3 +61,34 @@ Detection of a change made over SMB is one scan cycle, because:
   4,068/s on NAS.
 
 Parallel walking is the only remaining lever that reaches sub-minute detection.
+
+## Detection latency, measured (not predicted)
+
+Probes on the live pair, timestamps from the daemon's own status:
+
+| Event | Detected | Indexed |
+|---|---|---|
+| One file written over SMB | watcher fires, scoped pass starts **5 s** later | **~45 s** |
+| 100 files written at once | same pass, all 101 entries walked | **84 s** (was ~5 min) |
+| 500 files written at once (old tree) | two scoped passes needed previously | one pass after the settle-age fix |
+
+The 84 s is not the walk (no walk ran) and not the write (84 ms). It is the
+scoped pass itself: the settle gate now promotes files whose own mtime is older
+than the quiet window on first sight (the shape of every bulk import), and what
+remains is rename detection listing the whole index whenever a pass finds
+changes — the documented next fix.
+
+A single saved file being **seconds to a minute** is the number that decides
+whether the sync feels instant, and it is now in that range on this share.
+The 15-40 minute figures that appear earlier in this file describe the FALLBACK
+walk, which only applies to changes the watcher misses.
+
+## Open items, each with a specified fix
+
+1. Whole-directory deletes wait for a walk (a scoped pass cannot observe a scope
+   root that no longer exists). `docs/audit-known-issues.md` §5.
+2. Rename detection lists the full index on any pass that finds changes — the
+   ~60 s tail of an 84 s pass. Limiting it to the pass scope would break
+   cross-directory moves whose two halves arrive in different passes.
+3. The daemon holds handles on files it unlinks, so shfs leaves `.fuse_hidden`
+   placeholders that make a directory unremovable until restart. §4.
