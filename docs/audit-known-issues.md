@@ -101,3 +101,34 @@ unsettled keys), so a directory delete is confirmed by the events that describe
 it instead of waiting for the next walk. Everything else in the gate already
 handles scoped passes correctly (`confirmDeletions` preserves out-of-scope
 confirmations), so this is a bounded change.
+
+## 6. Orphaned child rows under a tombstoned directory (5 live rows, cosmetic)
+
+NAS-02's index carries five live rows whose parent is already tombstoned:
+
+```
+testdata.sync-conflict-19700101-000000-1/p6
+testdata.sync-conflict-19700101-000000-1/p6/moves
+testdata.sync-conflict-19700101-000000-1/r1201-002621
+testdata.sync-conflict-19700101-000000-1/r1201-002621/p4
+testdata.sync-conflict-19700101-000000-1/r1201-002621/p4/conflict
+```
+
+They survive full walks and keep reporting as `missing` drift, because a walk can
+only observe a path it can reach: the parent does not exist on disk, so nothing
+visits the children, so the deletion gate never confirms them and never clears
+them.
+
+The obvious fix — tombstone leftover children when a directory is removed — does
+not apply here: in that path `deleteDeletedChildren` REFUSES to remove the
+directory when it still has children the peer did not delete ("directory kept —
+it still holds files this peer did not delete"), which was verified with a test.
+So the rows were created by a different sequence (the parent was confirmed
+missing by a walk while its children stayed live) and a correct repair has to
+stat the paths before tombstoning them — an absent child may be re-created later,
+and a tombstoned row for a file that exists on disk is NOT re-added by the
+scanner (an existing deleted row is treated as "no change"), so a blind repair
+would lose that file permanently.
+
+Cost today: five empty directory rows, no data, no transfer, one node. Worth a
+careful repair pass, not a rushed one.
