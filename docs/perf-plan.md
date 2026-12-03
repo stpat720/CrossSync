@@ -47,7 +47,14 @@ checkpoint tuning below — kept for that case:
 - `wal_autocheckpoint`, `journal_size_limit`, `mmap_size`, `checkpoint(TRUNCATE)`
   at pass end.
 
-## Phase 2 — sub-second detection
+## Phase 2 — sub-second detection (IN PROGRESS)
+
+STATUS: item 1 shipped in 0.1.189. A scoped pass no longer lists every live row
+to find rename sources; it asks for tombstones, its own scope, and entries whose
+(size, mtime) matches an added path (files_meta, schema 2). The first attempt at
+this listed only the scope and the suite caught it turning a cross-directory
+rename into add + delete + a full peer re-upload — the meta query exists because
+of that test, not in spite of it.
 
 - Rename detection off the hot path: an incrementally maintained map of recent
   tombstones keyed by (size, mtime), plus a small persisted "vanished" journal,
