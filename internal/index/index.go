@@ -113,12 +113,20 @@ func (ix *Index) prepared(slot **sql.Stmt, query string) (*sql.Stmt, error) {
 // migrated forward and one written by a NEWER build is refused instead of being
 // silently mis-read. Two versions coexisting in a cluster is normal (0.1.103 and
 // 0.1.104 ran side by side during development), so the check is per-index.
-const schemaVersion = 1
+const schemaVersion = 2
 
 // migrations[i] upgrades user_version i to i+1. Empty today: the initial
 // layout is version 1. A future column or table gets an entry here instead of
 // "CREATE TABLE IF NOT EXISTS" quietly doing nothing on an existing file.
-var migrations = []string{}
+// migrations[i] upgrades user_version i to i+1.
+//
+// 1 -> 2: index on (size, modified_s, modified_ns). A scoped scan pairs a rename
+// by asking "which indexed path has this exact size and mtime"; without the
+// index that question is a full table scan of 1.17M rows, which is why every
+// change-carrying scoped pass cost 60-80 s.
+var migrations = []string{
+	`CREATE INDEX IF NOT EXISTS files_meta ON files(size, modified_s, modified_ns)`,
+}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS files (
@@ -736,6 +744,52 @@ func escapeLike(s string) string {
 // ("dir/" form), deepest name first. It is a name RANGE scan — name is the
 // primary key — so the cost is proportional to the subtree, not to the folder,
 // which matters when a directory tombstone has to walk its children.
+// ListByMeta iterates every entry (live or tombstoned) with this exact
+// (size, mtime). It is the rename prefilter: a rename preserves both, so the
+// candidate set for a newly added path is this query rather than a full scan.
+// Uses files_meta (schema 2).
+func (ix *Index) ListByMeta(size, modS int64, modNs int32, fn func(*FileInfo) error) error {
+	rows, err := ix.db.Query(`SELECT name,size,modified_s,modified_ns,mode,type,deleted,invalid,version,sequence,block_size,blocks
+		FROM files WHERE size=? AND modified_s=? AND modified_ns=?`, size, modS, modNs)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		fi := &FileInfo{}
+		if err := scanRow(rows, fi); err != nil {
+			return err
+		}
+		if err := fn(fi); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// ListDeleted iterates the TOMBSTONED entries only. A scoped pass needs exactly
+// these (they are the rename sources for paths another pass observed vanish) and
+// has no use for the live rows: it never walked them, so "not seen" says nothing
+// about them. Listing the whole table instead cost a scoped pass 60-80 s on a
+// 1.17M-row index — the tail that made an 84 s "instant" write.
+func (ix *Index) ListDeleted(fn func(*FileInfo) error) error {
+	rows, err := ix.db.Query(`SELECT name,size,modified_s,modified_ns,mode,type,deleted,invalid,version,sequence,block_size,blocks FROM files WHERE deleted=1`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		fi := &FileInfo{}
+		if err := scanRow(rows, fi); err != nil {
+			return err
+		}
+		if err := fn(fi); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 func (ix *Index) ListPrefix(prefix string, fn func(*FileInfo) error) error {
 	if prefix == "" || !strings.HasSuffix(prefix, "/") {
 		return fmt.Errorf("index: ListPrefix needs a trailing slash, got %q", prefix)

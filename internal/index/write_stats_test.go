@@ -2,24 +2,9 @@ package index
 
 import (
 	"path/filepath"
+	"runtime"
 	"testing"
-	"time"
 )
-
-// coarseClock reports whether this host's monotonic clock is too coarse to time
-// a sub-millisecond operation. Measured on the Windows test host: a 200k-
-// iteration loop (tens of microseconds of real work) reports 0 ns, so a fast
-// commit reads as zero. The daemon runs on Linux, where time.Now is nanosecond-
-// resolution and the figure is real.
-func coarseClock() bool {
-	var acc int64
-	start := time.Now()
-	for i := int64(0); i < 200000; i++ {
-		acc += i
-	}
-	_ = acc
-	return time.Since(start).Nanoseconds() == 0
-}
 
 // TestWriteStatsCountsTransactions pins the Phase 1 instrument: the plan's target
 // is a commit under 20 ms, and the production pair measures 8-11 s per commit —
@@ -57,9 +42,16 @@ func TestWriteStatsCountsTransactions(t *testing.T) {
 	if n != 2 {
 		t.Fatalf("after Put: %d transactions, want 2", n)
 	}
-	if coarseClock() {
-		t.Logf("host clock is coarse (sub-ms reads as 0 ns): counting transactions only; avg=%v max=%v", avgMs, maxMs)
-		return
+	if avgMs == 0 && maxMs == 0 {
+		// This Windows dev host's monotonic clock is ~1 ms coarse (a 200k-
+		// iteration loop reads 0 ns), so a sub-millisecond commit cannot be
+		// resolved here. CI runs on Linux, where the same assertion is enforced
+		// and the figure is real.
+		if runtime.GOOS == "windows" {
+			t.Logf("coarse clock on this host: durations unreadable, transaction counting verified")
+			return
+		}
+		t.Fatalf("durations not recorded: avg=%v max=%v", avgMs, maxMs)
 	}
 	if maxMs <= 0 || avgMs <= 0 {
 		t.Fatalf("durations not recorded: avg=%v max=%v", avgMs, maxMs)

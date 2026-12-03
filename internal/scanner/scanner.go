@@ -1183,7 +1183,40 @@ func (s *Scanner) detectRenames(changes []Change, seen map[string]bool, claimed 
 	// The deleted pass ALWAYS runs (a deletion is a change even when there
 	// is nothing to pair it with); the rename pairing is an optimization
 	// that only kicks in when a same-content target exists.
-	_ = s.ix.List(func(fi *index.FileInfo) error {
+	// A SCOPED pass only needs two slices of the index: the tombstones (they are
+	// the rename sources for paths some other pass saw vanish) and the live rows
+	// INSIDE its own scope (a path it walked and did not see is a deletion
+	// candidate). Iterating all 1.17M live rows for that pair cost 60-80 s on the
+	// production index — the tail of an otherwise-instant scoped pass.
+	visitIndex := func(fn func(*index.FileInfo) error) error {
+		if !scoped {
+			return s.ix.List(fn)
+		}
+		if err := s.ix.ListDeleted(fn); err != nil {
+			return err
+		}
+		for _, root := range scope {
+			if fi, ok, gerr := s.ix.Get(root); gerr == nil && ok && !fi.Deleted {
+				if err := fn(fi); err != nil {
+					return err
+				}
+			}
+			if err := s.ix.ListPrefix(root+"/", fn); err != nil {
+				return err
+			}
+		}
+		// Cross-scope rename sources: a path that vanished elsewhere and matches
+		// an add by (size, mtime) is the other half of a rename. Asking for those
+		// candidates directly keeps the guarantee (no add+delete instead of a
+		// move) without listing the live table.
+		for k := range addedByMT {
+			if err := s.ix.ListByMeta(k.size, k.modS, k.modNs, fn); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	_ = visitIndex(func(fi *index.FileInfo) error {
 		if seen[fi.Name] || claimed[fi.Name] {
 			return nil
 		}
