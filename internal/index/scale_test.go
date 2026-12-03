@@ -19,6 +19,9 @@ func TestScaleFullExchangePipeline(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")
 	}
+	if raceEnabled {
+		t.Skip("scale test seeds 1M rows; the race detector makes it exceed the package timeout (CI runs it unraced)")
+	}
 	const chunk = 4096
 	for _, n := range []int{100000, 200000, 1000000} {
 		t.Run(fmt.Sprintf("n%d", n), func(t *testing.T) {
@@ -73,6 +76,9 @@ func TestScaleFullExchangePipeline(t *testing.T) {
 func TestScaleLinearGrowth(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short")
+	}
+	if raceEnabled {
+		t.Skip("scale test seeds 1M rows; the race detector makes it exceed the package timeout (CI runs it unraced)")
 	}
 	measure := func(n int) time.Duration {
 		ix := openTestIndex(t)
