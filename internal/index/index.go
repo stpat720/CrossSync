@@ -69,9 +69,16 @@ type Index struct {
 	folderID string
 	nextSeq  int64
 	writes   atomic.Int64 // bumped on every files-table write; see WriteSeq
-	indexID  string       // cached; generated and persisted on first use
-	hookMu   sync.RWMutex
-	hook     func(string) // see SetWriteHook
+	// Write-latency instrumentation: the plan's Phase 1 target is a commit
+	// under 20 ms, and it cannot be chased without a live figure. Measured on
+	// the production pair at 8-11 s per commit, which multiplies every batch,
+	// scan and delete path in the daemon.
+	wcount  atomic.Int64 // completed write transactions
+	wtotNs  atomic.Int64 // total duration
+	wmaxNs  atomic.Int64 // worst single transaction
+	indexID string       // cached; generated and persisted on first use
+	hookMu  sync.RWMutex
+	hook    func(string) // see SetWriteHook
 	// Prepared statements for the two calls every walk makes per entry. With a
 	// plain db.QueryRow/Exec, database/sql prepares, executes and closes a
 	// statement on EVERY call; a 1.17M-entry walk therefore pays 1.17M
@@ -251,6 +258,30 @@ func (ix *Index) init() error {
 }
 
 // Close closes the database.
+// recordWrite updates the write-latency counters (Phase 1 instrumentation).
+func (ix *Index) recordWrite(d time.Duration) {
+	ns := d.Nanoseconds()
+	ix.wcount.Add(1)
+	ix.wtotNs.Add(ns)
+	for {
+		cur := ix.wmaxNs.Load()
+		if ns <= cur || ix.wmaxNs.CompareAndSwap(cur, ns) {
+			return
+		}
+	}
+}
+
+// WriteStats reports the number of completed index write transactions, the mean
+// duration in milliseconds and the worst single one. Cheap and lock-free: the
+// status poller reads it every few seconds.
+func (ix *Index) WriteStats() (count int64, avgMs, maxMs float64) {
+	n := ix.wcount.Load()
+	if n == 0 {
+		return 0, 0, 0
+	}
+	return n, float64(ix.wtotNs.Load()) / float64(n) / 1e6, float64(ix.wmaxNs.Load()) / 1e6
+}
+
 func (ix *Index) Close() error {
 	ix.stmtMu.Lock()
 	if ix.getStmt != nil {
@@ -440,6 +471,8 @@ const upsertFileSQL = `
 // Put upserts a FileInfo. If fi.Sequence is 0 a new sequence is allocated.
 func (ix *Index) Put(fi *FileInfo) error {
 	defer ix.writes.Add(1)
+	start := time.Now()
+	defer func() { ix.recordWrite(time.Since(start)) }()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if fi.Sequence == 0 {
@@ -471,6 +504,8 @@ func (ix *Index) Put(fi *FileInfo) error {
 // Put. The transaction is rolled back on any error, so a batch is atomic.
 func (ix *Index) PutBatch(files []*FileInfo) error {
 	defer ix.writes.Add(1)
+	start := time.Now()
+	defer func() { ix.recordWrite(time.Since(start)) }()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if len(files) == 0 {

@@ -170,6 +170,13 @@ type FolderStatus struct {
 	NotShared        bool     `json:"not_shared"`           // peers exist but none (known) will sync this folder
 	GuardTripped     bool     `json:"guard_tripped"`        // legacy: the guard no longer blocks (see Hold)
 	PendingDeletions int      `json:"pending_deletions"`    // live files globally deleted, waiting to be removed
+	// Index write-latency, measured inside the daemon (docs/perf-plan.md
+	// Phase 1: the target is a commit under 20 ms). Reported rather than
+	// inferred, because 8-11 s per commit was invisible from outside and
+	// multiplied every batch, scan and delete path.
+	IndexWrites int64   `json:"index_writes"` // completed write transactions
+	IndexAvgMs  float64 `json:"index_avg_ms"` // mean duration
+	IndexMaxMs  float64 `json:"index_max_ms"` // worst single transaction
 	// PendingVerified describes the DOWNLOAD figure (pending_files /
 	// pending_bytes): true when a complete peer view backs it. It is false when
 	// the number genuinely cannot be known — no view at all, a view
@@ -448,6 +455,9 @@ func (s *Service) Folders() []FolderStatus {
 		// request (the UI polls every couple of seconds). It is refreshed by
 		// the same 5s ticker as pending_files/pending_up.
 		fs.PendingDeletions = int(f.Engine.Stats.PendingDeleteCount.Load())
+		fs.IndexWrites = f.Engine.Stats.IndexWrites.Load()
+		fs.IndexAvgMs = float64(f.Engine.Stats.IndexAvgUs.Load()) / 1000
+		fs.IndexMaxMs = float64(f.Engine.Stats.IndexMaxUs.Load()) / 1000
 		// Two answers, not one (see sync.PendingBasis): the download figure is
 		// publishable whenever a complete peer view backs it — including in the
 		// middle of a live round, as of round start — while the upload figure

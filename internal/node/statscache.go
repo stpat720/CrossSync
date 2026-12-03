@@ -131,6 +131,7 @@ func (n *Node) refreshFolderStatusCounts(f *Folder) {
 	if !n.scanSnapshot(f.Cfg.ID).Running {
 		f.refreshIndexStats()
 	}
+	f.Engine.RefreshIndexStats()
 	if n.Events == nil {
 		return
 	}

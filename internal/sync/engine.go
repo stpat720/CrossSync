@@ -82,6 +82,13 @@ type EngineStats struct {
 	// number that decides how far this design scales, so it is measured rather
 	// than guessed at.
 	PendingComputeMs atomic.Int64
+	// Index write-latency instrumentation (docs/perf-plan.md Phase 1). The plan
+	// targets a commit under 20 ms; the production pair measured 8-11 s, which
+	// multiplies every batch, scan and delete. Published in the folder status so
+	// the number is chased with data, not intuition.
+	IndexWrites atomic.Int64
+	IndexAvgUs  atomic.Int64
+	IndexMaxUs  atomic.Int64
 	// lastPendingRefresh is when RefreshPendingStats last did real work. It is
 	// called after every round AND by the background refresher, so a busy drain
 	// used to pay a full index walk per round between every couple of applied
@@ -1312,6 +1319,18 @@ func (e *Engine) CachedPendingUploads() ([]string, bool) {
 // NOTE: the index pool is capped at one connection, so no nested query may
 // run inside a List/ListAll callback — names are collected first and the
 // global model is consulted afterwards.
+// RefreshIndexStats copies the index's write-latency figures into the cached
+// stats the status page reads. Cheap and lock-free (the index keeps atomics).
+func (e *Engine) RefreshIndexStats() {
+	if e.Ix == nil {
+		return
+	}
+	n, avgMs, maxMs := e.Ix.WriteStats()
+	e.Stats.IndexWrites.Store(n)
+	e.Stats.IndexAvgUs.Store(int64(avgMs * 1000))
+	e.Stats.IndexMaxUs.Store(int64(maxMs * 1000))
+}
+
 func (e *Engine) PendingDeletions() ([]string, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
