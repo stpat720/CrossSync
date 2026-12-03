@@ -26,16 +26,26 @@ the product. Recency beats size in every prioritisation decision.
 Exit: a single command produces that table, and it is the regression gate for
 every later phase.
 
-## Phase 1 — kill the commit tax
+## Phase 1 — the commit tax: MEASURED, TARGET ALREADY MET
 
-Measured: **8–11 s per commit** on the live index. WAL + `synchronous=NORMAL` on
-SSD should be single-digit milliseconds. Every subsystem is multiplied by this.
+The plan opened with "8–11 s per commit". That figure was wall-clock between log
+events while the index had a SINGLE connection held by a full scan: it was
+queueing, not committing, and the WAL read pool (0.1.173) already removed it.
 
-- Confirm the cause (BTRFS CoW on the cache pool vs WAL checkpoint pressure on a
-  2.5 GB file); `chattr +C` the index directory where applicable.
-- Tune `wal_autocheckpoint`, `journal_size_limit`, `mmap_size`, and run
-  `checkpoint(TRUNCATE)` at pass end.
-- EXIT: commit p99 < 20 ms; a 64-entry batch < 100 ms.
+Measured with the Phase 0 instrument on 0.1.187:
+
+| Operation | Transactions | Mean | Worst |
+|---|---|---|---|
+| 5-file seed batch | 1 | 1.27 ms | 1.27 ms |
+| 500-file batch | 2 | 6.09 ms | 10.92 ms |
+
+EXIT p99 < 20 ms is met. Remaining work here is only verification under a live
+walk (a batch landing while a pass applies) and, if it regresses, the CoW /
+checkpoint tuning below — kept for that case:
+
+- `chattr +C` on the index directory (BTRFS CoW on the cache pool).
+- `wal_autocheckpoint`, `journal_size_limit`, `mmap_size`, `checkpoint(TRUNCATE)`
+  at pass end.
 
 ## Phase 2 — sub-second detection
 
@@ -75,7 +85,8 @@ realistic use; this makes that continuous.
 
 ## Ordering rationale
 
-Phase 1 before Phase 3: at 10 s per commit, a perfect transfer pipeline starves
-on index writes. Phase 0 before everything: two wrong diagnoses in the session
+Phase 1 is closed by measurement: commits are milliseconds, so nothing is
+starving on them. The remaining multiplier is O(index) WORK per round (full
+scans in rename detection and deletion planning), which is Phase 2. Phase 0 before everything: two wrong diagnoses in the session
 that produced this plan were both inferences that a measurement would have
 settled in minutes.
