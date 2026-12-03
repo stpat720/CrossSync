@@ -115,9 +115,6 @@ func (ix *Index) prepared(slot **sql.Stmt, query string) (*sql.Stmt, error) {
 // 0.1.104 ran side by side during development), so the check is per-index.
 const schemaVersion = 2
 
-// migrations[i] upgrades user_version i to i+1. Empty today: the initial
-// layout is version 1. A future column or table gets an entry here instead of
-// "CREATE TABLE IF NOT EXISTS" quietly doing nothing on an existing file.
 // migrations[i] upgrades user_version i to i+1.
 //
 // 1 -> 2: index on (size, modified_s, modified_ns). A scoped scan pairs a rename
@@ -125,6 +122,7 @@ const schemaVersion = 2
 // index that question is a full table scan of 1.17M rows, which is why every
 // change-carrying scoped pass cost 60-80 s.
 var migrations = []string{
+	"", // unused: migrations[v] upgrades v to v+1, so version 1 lives at index 1
 	`CREATE INDEX IF NOT EXISTS files_meta ON files(size, modified_s, modified_ns)`,
 }
 
@@ -256,6 +254,16 @@ func (ix *Index) init() error {
 	if err := ix.migrate(); err != nil {
 		return err
 	}
+	// The rename prefilter's index is ensured HERE, not only by the migration:
+	// a build (0.1.189) bumped user_version to 2 without creating it, because
+	// migrations[v] upgrades v to v+1 and the slice entry was at index 0. Those
+	// databases now claim version 2 while lacking the index, so the migration
+	// will never run for them. CREATE INDEX IF NOT EXISTS is idempotent and
+	// costs one pass the first time.
+	if _, err := ix.db.Exec(`CREATE INDEX IF NOT EXISTS files_meta ON files(size, modified_s, modified_ns)`); err != nil {
+		return fmt.Errorf("index: files_meta: %w", err)
+	}
+
 	// Determine next sequence from the max stored sequence.
 	var max int64
 	if err := ix.db.QueryRow(`SELECT COALESCE(MAX(sequence),0) FROM files`).Scan(&max); err != nil {
