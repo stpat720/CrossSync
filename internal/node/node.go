@@ -3008,9 +3008,17 @@ func (n *Node) scanPass(f *Folder, scope []string, forced bool) (applied int, er
 			}
 		}
 	}
-	// Case collisions can only newly appear (or clear) when files were
-	// added or deleted, so only re-check then.
-	if foundNewOrGone {
+	// Case collisions can only newly appear (or clear) when files were added or
+	// deleted — and the check that proves it lists the WHOLE index (1.17M rows,
+	// 2 GB of block hashes on the measured folder). Measured: a scoped pass that
+	// applied 21 changes then sat 35+ s in this call, which is most of the 65 s
+	// a 100-file write took to appear.
+	//
+	// A FULL walk re-reads the tree anyway and is the right place to pay for it.
+	// A scoped pass cannot miss a NEW collision for long: the next full walk
+	// (15 min at worst, one walk duration after this one) reports it, and a
+	// collision is an SMB hazard that needs a human, not a transfer decision.
+	if foundNewOrGone && !scoped {
 		n.checkCaseCollisions(id)
 	}
 	// Publish the stability gate's in-flight set. This must happen on EVERY
