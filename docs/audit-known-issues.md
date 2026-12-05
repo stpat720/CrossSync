@@ -132,3 +132,39 @@ would lose that file permanently.
 
 Cost today: five empty directory rows, no data, no transfer, one node. Worth a
 careful repair pass, not a rushed one.
+
+## 5b. Deletes measured on 0.1.192: still walk-bound (blocks relaxing the interval)
+
+Controlled test through the daemon's own API (`kind:"base"` then `kind:"cleanup"`),
+so the shape is exactly "files vanished from disk while the index still lists
+them":
+
+```
+07:00:48  seed 5 files   -> indexed immediately (1,061,084 -> 1,061,089)
+07:00:48  cleanup        -> files stayed 1,061,089
++15 min   unchanged, a full walk running in "applying"
+```
+
+Adds are event-driven (seconds); deletes were NOT confirmed by the watcher's
+passes inside a 15-minute window. **Until this is fixed, a walk every few hours
+would hold a deleted folder's entries — and the peer's copies and space — for
+that long.** This is the blocker for raising `full_max`.
+
+### What is known about the cause
+
+A scoped pass over an ABSENT scope root produced no confirmed deletions. The
+candidate path is shared with a full walk: `detectRenames` enumerates the index
+entries under the scope (tombstones + `Get(root)` + `ListPrefix(root+"/")`), the
+entry is in scope, its targeted `Lstat` says ENOENT, and then
+`confirmDeletions` holds it because `deletionScans` (2) wants a second
+observation — and a watcher delete produces one event burst, so the second
+observation arrives with the next WALK.
+
+The attempted fix (confirm in one pass when the parent directory is absent,
+`parentAbsent`) did NOT change the observed result: the pass still returned no
+changes, so the candidates are being dropped before the confirmation gate rather
+than held by it. The next step is a characterisation test that prints the
+candidate list at each stage (`detectRenames` output, then `confirmDeletions`
+input/output) — the failure must be reproduced in a test BEFORE the fix is
+attempted again, because this is the one path in the system that can delete real
+files.
