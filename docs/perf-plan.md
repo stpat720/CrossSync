@@ -64,6 +64,19 @@ of that test, not in spite of it.
 - Orphan repair with a stat guard (a blind tombstone can lose a file).
 - EXIT: change visible < 2 s; delete < 5 s; scoped pass < 50 ms CPU per 100 paths.
 
+### Phase 2 findings so far (measured on the live pair)
+
+| Stage | Cost before | Status |
+|---|---|---|
+| rename prefilter (full table list) | ~60-80 s per change-carrying scoped pass | fixed: tombstones + scope + `(size, mtime)` lookups via `files_meta` |
+| case-collision check (full table list) | 35+ s per scoped pass with an add | fixed: full walks only |
+| `Index.Stats()` (6-way aggregate, 2 LIKEs) | **2.9 s**, called every 5 s | open — a permanent background tax |
+| pass start, `walking` with walked=0 | ~29 s | open — waits on the sync planner's index work |
+
+Also learned: the walk itself is 304 s for a tree the filesystem stats in 36.5 s,
+because it does one index lookup per entry. That is Phase 4's headline (bulk
+per-directory reads first, then parallel walkers).
+
 ## Phase 3 — line-rate large files
 
 - Remote delta: both sides hold per-file block hashes; request only mismatching
