@@ -168,3 +168,37 @@ candidate list at each stage (`detectRenames` output, then `confirmDeletions`
 input/output) — the failure must be reproduced in a test BEFORE the fix is
 attempted again, because this is the one path in the system that can delete real
 files.
+
+### 5c. The one-pass deletion rule works — and breaks the rename guarantee
+
+Built the characterisation test the plan asked for. It calls each stage
+directly, which produced the first accurate picture of this path:
+
+```
+initial pass          -> 3 changes (dir + 2 files), applied to the index
+remove the directory
+detectRenames         -> 3 changes, all Deleted          (candidates ARE produced)
+confirmDeletions #1   -> 1 change  (only the directory)   (the gate holds the files)
+confirmDeletions #2   -> 3 changes                        (the gate confirms them)
+```
+
+So candidates are produced and the gate holds them exactly as documented; a
+watcher delete produces ONE pass, so the second observation waits for a walk.
+
+A rule that confirms immediately when the PARENT directory is absent fixed it —
+both files confirmed in the first pass — and `TestDeletionWithIntactParentStillWaits`
+proved the other half (a deletion with an intact parent still waits).
+
+**But it broke two existing tests**, and they encode a guarantee worth more than
+the latency: `TestRenameDeletionWaitsForSettleGate` and
+`TestScopedRenameDeletionDefersToo`. A deleted path under a vanished directory can
+be the OLD HALF OF A RENAME whose new copy is still settling; publishing that
+deletion alone makes the peer destroy or park its copy and re-upload every byte at
+the new path — the exact regression the deferral exists to prevent. The deferral
+is keyed on the stability gate's unsettled (size, mtime) set, which does not cover
+every shape these tests build.
+
+So the next change must be narrower: confirm under an absent parent only when the
+change is not a rename candidate — no unclaimed add in this pass with the same
+(size, mtime) and content — rather than relying on `deferred` alone. Both tests
+must pass unchanged, plus the absent-parent test, before it ships.
