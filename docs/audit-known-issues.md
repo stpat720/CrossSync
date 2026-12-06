@@ -259,3 +259,16 @@ Phase 2 target of under 5 s. The pass reports `walked 0` for its whole duration
 because the scope root is gone, which makes the phase labels useless for this
 shape — the next instrument is per-stage timing inside the pass (start -> settle
 read -> apply -> publish), since the delete itself is now decided in one pass.
+
+### 5g. Re-measured on 0.1.200 (stats cache): 21 s
+
+```
+12:04:19  directory deleted
+12:04:40  index dropped the entries   -> 21 s   (was 28 s on 0.1.198, 15+ min before the fix)
+```
+
+The consuming scoped pass took 12 s for 6 changes, so roughly 9 s is event delivery
+and status refresh and 12 s is the pass. Still above the under-5-s Phase 2 target;
+the pass internals (settle read -> hashing -> rename/deletion -> apply -> publish)
+need per-stage timing to go further, since `walked 0` makes the phase label
+useless for a scope whose root is gone.
