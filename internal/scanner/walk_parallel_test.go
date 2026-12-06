@@ -65,6 +65,7 @@ func TestScopeNamingASingleFileWithWorkers(t *testing.T) {
 	writeFile(t, root, "dir/file.bin", "content")
 	s := New(root, ix, &ignore.Matcher{})
 	s.SetWalkWorkers(8)
+	s.SetSettleScans(1) // the stability gate is a different test's subject
 	changes, err := s.ScanScope([]string{"dir/file.bin"})
 	if err != nil {
 		t.Fatalf("scoped pass over a file path: %v", err)
