@@ -38,7 +38,7 @@ func TestDeltaMessageRoundTrips(t *testing.T) {
 // TestDeltaTypesAreAppended keeps the wire contract: new types take new numbers, so
 // an older peer's decoder still reads every type it knows.
 func TestDeltaTypesAreAppended(t *testing.T) {
-	if !(MsgDeltaIndex > MsgIndexAck && MsgDeltaPlan > MsgDeltaIndex && MsgDeltaChunk > MsgDeltaPlan && MsgDeltaEnd > MsgDeltaChunk) {
+	if MsgDeltaIndex <= MsgIndexAck || MsgDeltaPlan <= MsgDeltaIndex || MsgDeltaChunk <= MsgDeltaPlan || MsgDeltaEnd <= MsgDeltaChunk {
 		t.Fatalf("delta types are not appended after index-ack: %d %d %d %d",
 			MsgDeltaIndex, MsgDeltaPlan, MsgDeltaChunk, MsgDeltaEnd)
 	}
