@@ -484,7 +484,7 @@ func (s *Scanner) Scan() ([]Change, error) {
 // (how much has been walked and hashed). The callback is invoked from the
 // scanning goroutine and must be fast and non-blocking.
 func (s *Scanner) ScanWithProgress(fn func(Progress)) ([]Change, error) {
-	return s.scanScoped(fn, nil, false, s.batchSink)
+	return s.scanScoped(fn, nil, false, s.batchSink, nil)
 }
 
 // ScanBatchWithProgress is a whole-folder pass whose hashed entries are APPLIED
@@ -494,7 +494,7 @@ func (s *Scanner) ScanWithProgress(fn func(Progress)) ([]Change, error) {
 // sink the scoped pass's single file, bank it into the walk's counters and skip
 // the scoped pass's own apply. The node always uses this form.
 func (s *Scanner) ScanBatchWithProgress(fn func(Progress), sink func([]Change) error) ([]Change, error) {
-	return s.scanScoped(fn, nil, false, sink)
+	return s.scanScoped(fn, nil, false, sink, nil)
 }
 
 // ScanForceWithProgress is a whole-folder VERIFIED scan: every file is re-hashed
@@ -503,11 +503,11 @@ func (s *Scanner) ScanBatchWithProgress(fn func(Progress), sink func([]Change) e
 // concurrent scoped pass of the same folder cannot consume (and silently weaken)
 // an operator's verified scan. Only that one pass re-hashes.
 func (s *Scanner) ScanForceWithProgress(fn func(Progress)) ([]Change, error) {
-	return s.scanScoped(fn, nil, true, nil)
+	return s.scanScoped(fn, nil, true, nil, nil)
 }
 
 func (s *Scanner) scan(fn func(Progress)) ([]Change, error) {
-	return s.scanScoped(fn, nil, false, s.batchSink)
+	return s.scanScoped(fn, nil, false, s.batchSink, nil)
 }
 
 // ScanScope walks only the given subtrees (slash-relative paths, files or
@@ -523,7 +523,7 @@ func (s *Scanner) scan(fn func(Progress)) ([]Change, error) {
 //   - a scope root that no longer exists is simply absent, so its index entries
 //     become deletion candidates — subject to the usual confirmation gate.
 func (s *Scanner) ScanScope(scope []string) ([]Change, error) {
-	return s.scanScoped(nil, scope, false, nil)
+	return s.scanScoped(nil, scope, false, nil, nil)
 }
 
 // ScanScopeWithProgress is ScanScope with a progress callback. A scoped pass
@@ -531,10 +531,20 @@ func (s *Scanner) ScanScope(scope []string) ([]Change, error) {
 // are also the input to rename pairing), so it never takes a batch sink, even if
 // a full walk of the same folder currently has one.
 func (s *Scanner) ScanScopeWithProgress(scope []string, fn func(Progress)) ([]Change, error) {
-	return s.scanScoped(fn, scope, false, nil)
+	return s.scanScoped(fn, scope, false, nil, nil)
 }
 
-func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sink func([]Change) error) ([]Change, error) {
+// ScanScopeRemovalsWithProgress is ScanScope for a batch the watcher reported as
+// DELETIONS (fsnotify Remove). Those paths skip the second-observation rule: the
+// kernel observed the unlink, so absence is not inferred from "the walk did not
+// see it". Everything else — the in-scope rule, the rename deferral — is
+// unchanged, and a RENAME event never reaches here as a removal, which is what
+// keeps a directory rename from publishing its old half.
+func (s *Scanner) ScanScopeRemovalsWithProgress(scope []string, removed map[string]bool, fn func(Progress)) ([]Change, error) {
+	return s.scanScoped(fn, scope, false, nil, removed)
+}
+
+func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sink func([]Change) error, removed map[string]bool) ([]Change, error) {
 	emit := func(p Progress) {
 		if fn != nil {
 			fn(p)
@@ -853,7 +863,7 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 	// Rename pairing already ran (above) on the same "absent from the walk" set,
 	// so a move is still detected on the FIRST scan; only the deletions that
 	// were not part of a rename wait for confirmation.
-	changes = s.confirmDeletions(changes, now, inScope, unsettledKeys(settle, nextSettle), len(scope) > 0)
+	changes = s.confirmDeletions(changes, now, inScope, unsettledKeys(settle, nextSettle), len(scope) > 0, removed)
 	// Last probe before any persistent state is written: a pause that landed
 	// during the deletion pass must not restamp the settle/missing tables for a
 	// walk that was abandoned half way.
@@ -1002,7 +1012,27 @@ func (s *Scanner) publishMissing(prev, next map[string]index.MissingState, inSco
 // the loop). Deferring it is what keeps the two halves of a move together on
 // the wire: the gate cannot advertise the new path early, so the deletion must
 // not go out early either.
-func (s *Scanner) confirmDeletions(changes []Change, now int64, inScope func(string) bool, unsettled map[mtKey]struct{}, scoped bool) []Change {
+// removalConfirmed reports whether the watcher reported name — or any directory
+// above it — as removed. A removed directory speaks for its whole subtree: the
+// kernel delivered the unlink of the directory, and nothing inside it can exist.
+func removalConfirmed(removed map[string]bool, name string) bool {
+	if len(removed) == 0 {
+		return false
+	}
+	for p := name; p != ""; {
+		if removed[p] {
+			return true
+		}
+		i := strings.LastIndexByte(p, '/')
+		if i < 0 {
+			return false
+		}
+		p = p[:i]
+	}
+	return false
+}
+
+func (s *Scanner) confirmDeletions(changes []Change, now int64, inScope func(string) bool, unsettled map[mtKey]struct{}, scoped bool, removed map[string]bool) []Change {
 	if s.deletionScans <= 1 {
 		// Gate off: forget any half-confirmed state so turning it back on
 		// starts from a clean table. A scoped pass must not wipe rows another
@@ -1061,6 +1091,19 @@ func (s *Scanner) confirmDeletions(changes []Change, now int64, inScope func(str
 	out := changes[:0]
 	for _, c := range changes {
 		if c.Kind != Deleted || c.Info == nil {
+			out = append(out, c)
+			continue
+		}
+		// The kernel observed this path being unlinked (fsnotify Remove). That is
+		// a direct observation, not an inference from "the walk did not see it",
+		// so it needs ONE pass — otherwise a watcher delete waits for a second
+		// pass that only the next full walk supplies (measured: 15+ minutes on the
+		// live pair, with the folder's entries and the peer's copies held).
+		//
+		// The rename deferral above still wins: a RENAME event is never reported
+		// as a removal, so the old half of a move keeps the ordinary two-look
+		// rule, and a settling twin keeps it deferred.
+		if !deferred[c.Info.Name] && removalConfirmed(removed, c.Info.Name) {
 			out = append(out, c)
 			continue
 		}

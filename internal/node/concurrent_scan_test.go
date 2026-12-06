@@ -1,6 +1,7 @@
 package node
 
 import (
+	"crosssync/internal/watcher"
 	"errors"
 	"os"
 	"path/filepath"
@@ -307,7 +308,7 @@ func TestSecondWalkRefusedAndScopedQueueCoalesces(t *testing.T) {
 	var calls [][]string
 	gate := make(chan struct{})
 	started := make(chan struct{}, 1)
-	q := newPathQueue(func(rels []string) error {
+	q := newPathQueue(func(rels []string, removed map[string]bool) error {
 		mu.Lock()
 		calls = append(calls, append([]string(nil), rels...))
 		first := len(calls) == 1
@@ -318,10 +319,10 @@ func TestSecondWalkRefusedAndScopedQueueCoalesces(t *testing.T) {
 		}
 		return nil
 	}, nil)
-	q.Add([]string{"one.txt"})
+	q.Add([]watcher.Change{{Path: "one.txt"}})
 	<-started
-	q.Add([]string{"two.txt"})
-	q.Add([]string{"three.txt"})
+	q.Add([]watcher.Change{{Path: "two.txt"}})
+	q.Add([]watcher.Change{{Path: "three.txt"}})
 	close(gate)
 	deadline := time.Now().Add(3 * time.Second)
 	for {

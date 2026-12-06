@@ -17,7 +17,7 @@ func drain(t *testing.T, w *Watcher, want ...string) {
 		case batch := <-w.Changes():
 			seen := map[string]bool{}
 			for _, b := range batch {
-				seen[b] = true
+				seen[b.Path] = true
 			}
 			all := true
 			for _, x := range want {
@@ -102,5 +102,44 @@ func TestWatcherSuppressesReserved(t *testing.T) {
 		t.Fatalf("reserved writes must not emit events, got %v", batch)
 	case <-time.After(1500 * time.Millisecond):
 		// Correct: nothing emitted.
+	}
+}
+
+// TestWatcherReportsRemoval pins the bit the scanner needs to confirm a delete in
+// one pass: fsnotify knows a path was UNLINKED, and flattening the event to a
+// bare path threw that away — every watcher-driven delete then waited for a
+// second scan, which only a full walk (minutes later) supplied.
+func TestWatcherReportsRemoval(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "gone.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(root, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+
+	if err := os.Remove(filepath.Join(root, "gone.txt")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case batch := <-w.Changes():
+			for _, c := range batch {
+				if c.Path == "gone.txt" {
+					if !c.Removed {
+						t.Fatalf("an unlink was reported as a plain change: %+v", c)
+					}
+					return
+				}
+			}
+		case <-deadline:
+			t.Fatal("no batch mentioning gone.txt")
+		}
 	}
 }

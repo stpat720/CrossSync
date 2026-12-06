@@ -26,9 +26,15 @@ type Watcher struct {
 	Fs   *fsnotify.Watcher
 	logf func(format string, args ...any)
 
-	changes chan []string
+	changes chan []Change
 
-	mu      sync.Mutex
+	mu sync.Mutex
+	// pending maps a relative path to whether the LAST event seen for it was an
+	// unlink. A later Create/Write clears it: the path exists again. The bit is
+	// carried to the scanner because an add is provable with one stat while a
+	// deletion is only ever absence — without it every delete waits for a second
+	// scan, and a watcher pass never has one (the next is a full walk, minutes
+	// later).
 	pending map[string]bool
 	timer   *time.Timer
 	watches int
@@ -50,7 +56,7 @@ func New(root string, logf func(format string, args ...any)) (*Watcher, error) {
 		Root:    root,
 		Fs:      fs,
 		logf:    logf,
-		changes: make(chan []string, 8),
+		changes: make(chan []Change, 8),
 		pending: map[string]bool{},
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
@@ -95,10 +101,16 @@ func (w *Watcher) addTree(dir string) error {
 	})
 }
 
+// Change is one path from a batch, with the operation the kernel reported.
+type Change struct {
+	Path    string
+	Removed bool // fsnotify said Remove: the path was unlinked
+}
+
 // Changes returns a channel of debounced, deduplicated batches of changed
 // relative paths (slash-separated). The consumer should trigger a scan per
 // batch.
-func (w *Watcher) Changes() <-chan []string { return w.changes }
+func (w *Watcher) Changes() <-chan []Change { return w.changes }
 
 // WatchCount returns the number of directories currently watched.
 func (w *Watcher) WatchCount() int {
@@ -159,7 +171,11 @@ func (w *Watcher) handle(ev fsnotify.Event) {
 		_ = w.Fs.Remove(ev.Name)
 	}
 	w.mu.Lock()
-	w.pending[rel] = true
+	if prev, seen := w.pending[rel]; !seen || prev {
+		// Only a Remove makes it a deletion; a later Create/Write means the path
+		// is back (a replacement, a touch, an editor's save).
+		w.pending[rel] = ev.Op&fsnotify.Remove != 0
+	}
 	if w.timer == nil {
 		w.timer = time.AfterFunc(Debounce, w.flush)
 	}
@@ -176,14 +192,14 @@ func (w *Watcher) flush() {
 	if len(w.pending) == 0 {
 		return
 	}
-	keys := make([]string, 0, len(w.pending))
-	for k := range w.pending {
-		keys = append(keys, k)
+	batch := make([]Change, 0, len(w.pending))
+	for k, removed := range w.pending {
+		batch = append(batch, Change{Path: k, Removed: removed})
 	}
 	w.pending = map[string]bool{}
-	sort.Strings(keys)
+	sort.Slice(batch, func(i, j int) bool { return batch[i].Path < batch[j].Path })
 	select {
-	case w.changes <- keys:
+	case w.changes <- batch:
 	default:
 		// Consumer busy; drop rather than grow unbounded. The periodic
 		// rescan is the safety net that covers dropped batches.

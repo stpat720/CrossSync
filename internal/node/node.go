@@ -2104,6 +2104,29 @@ func (n *Node) scanFolderNow(id string, wait bool) (int, error) {
 // watcher queue coalesces the paths that arrive while one runs), and their
 // index writes are serialised with the walk's by the engine lock (see
 // applyScanChanges).
+// ScanFolderPathsWithRemovals is ScanFolderPaths for a watcher batch that also
+// reported deletions.
+func (n *Node) ScanFolderPathsWithRemovals(id string, rels []string, removed map[string]bool) (int, error) {
+	if len(rels) == 0 {
+		return 0, nil
+	}
+	f, ok := n.lookupFolder(id)
+	if !ok {
+		return 0, fmt.Errorf("unknown folder %q", id)
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if cur, ok := n.lookupFolder(id); !ok || cur != f {
+		return 0, fmt.Errorf("unknown folder %q", id)
+	}
+	if f.Paused() {
+		return 0, ErrFolderPaused
+	}
+	f.beginScoped()
+	defer f.endScoped()
+	return n.scanFolderScopedRemovals(f, rels, removed)
+}
+
 func (n *Node) ScanFolderPaths(id string, rels []string) (int, error) {
 	if len(rels) == 0 {
 		return 0, nil
@@ -2767,6 +2790,12 @@ func (n *Node) scanFolderScoped(f *Folder, scope []string) (int, error) {
 	return n.scanPass(f, scope, false)
 }
 
+// scanFolderScopedRemovals is scanFolderScoped for a watcher batch that carried
+// deletions (see watcher.Change).
+func (n *Node) scanFolderScopedRemovals(f *Folder, scope []string, removed map[string]bool) (int, error) {
+	return n.scanPassRemovals(f, scope, false, removed)
+}
+
 // scanPass runs ONE scan pass: a full walk (scope nil) or a path-scoped pass.
 //
 // Both kinds share this body — equally because the change set, the apply and the
@@ -2780,6 +2809,10 @@ func (n *Node) scanFolderScoped(f *Folder, scope []string) (int, error) {
 //   - a scoped pass never infers a deletion outside its scope (the scanner
 //     enforces that; see Scanner.ScanScope).
 func (n *Node) scanPass(f *Folder, scope []string, forced bool) (applied int, err error) {
+	return n.scanPassRemovals(f, scope, forced, nil)
+}
+
+func (n *Node) scanPassRemovals(f *Folder, scope []string, forced bool, removed map[string]bool) (applied int, err error) {
 	id := f.Cfg.ID
 	scoped := len(scope) > 0
 	// A paused folder does not scan: no walking, no hashing, no index writes
@@ -2889,7 +2922,11 @@ func (n *Node) scanPass(f *Folder, scope []string, forced bool) (applied int, er
 	var changes []scanner.Change
 	switch {
 	case scoped:
-		changes, err = f.Scanner.ScanScopeWithProgress(scope, progress)
+		if len(removed) > 0 {
+			changes, err = f.Scanner.ScanScopeRemovalsWithProgress(scope, removed, progress)
+		} else {
+			changes, err = f.Scanner.ScanScopeWithProgress(scope, progress)
+		}
 	case forced:
 		changes, err = f.Scanner.ScanForceWithProgress(progress)
 	case batchPass:

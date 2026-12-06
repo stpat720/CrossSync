@@ -4,6 +4,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"crosssync/internal/watcher"
 )
 
 // pathQueue coalesces filesystem-change batches into scoped scans for ONE
@@ -15,27 +17,27 @@ import (
 // by the next iteration), and each scan walks only the paths that changed.
 type pathQueue struct {
 	mu      sync.Mutex
-	pending map[string]struct{}
+	pending map[string]bool // path -> was removed
 	running bool
-	scan    func([]string) error // scans one batch
+	scan    func([]string, map[string]bool) error // scans one batch, with its known removals
 	logf    func(string, ...any)
 }
 
-func newPathQueue(scan func([]string) error, logf func(string, ...any)) *pathQueue {
-	return &pathQueue{pending: map[string]struct{}{}, scan: scan, logf: logf}
+func newPathQueue(scan func([]string, map[string]bool) error, logf func(string, ...any)) *pathQueue {
+	return &pathQueue{pending: map[string]bool{}, scan: scan, logf: logf}
 }
 
 // Add merges a batch and starts the worker if it is idle.
-func (q *pathQueue) Add(rels []string) {
-	if len(rels) == 0 {
+func (q *pathQueue) Add(batch []watcher.Change) {
+	if len(batch) == 0 {
 		return
 	}
 	q.mu.Lock()
-	for _, r := range rels {
-		if r == "" || r == "." {
+	for _, c := range batch {
+		if c.Path == "" || c.Path == "." {
 			continue
 		}
-		q.pending[r] = struct{}{}
+		q.pending[c.Path] = c.Removed
 	}
 	if q.running || len(q.pending) == 0 {
 		q.mu.Unlock()
@@ -55,17 +57,21 @@ func (q *pathQueue) worker() {
 			q.mu.Unlock()
 			return
 		}
+		removed := make(map[string]bool, len(q.pending))
 		batch := make([]string, 0, len(q.pending))
-		for r := range q.pending {
+		for r, wasRemoved := range q.pending {
 			batch = append(batch, r)
+			if wasRemoved {
+				removed[r] = true
+			}
 		}
-		q.pending = map[string]struct{}{}
+		q.pending = map[string]bool{}
 		q.mu.Unlock()
 
 		// Drop paths already covered by a shorter one in the same batch (a
 		// directory event plus its children would otherwise be walked twice).
 		batch = collapsePaths(batch)
-		if err := q.scan(batch); err != nil && q.logf != nil {
+		if err := q.scan(batch, removed); err != nil && q.logf != nil {
 			q.logf("watcher scan: %v", err)
 		}
 	}

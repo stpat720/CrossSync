@@ -1,6 +1,7 @@
 package node
 
 import (
+	"crosssync/internal/watcher"
 	"reflect"
 	"sync"
 	"testing"
@@ -27,7 +28,7 @@ func TestPathQueueCoalescesWithoutLosingPaths(t *testing.T) {
 	firstStarted := make(chan struct{})
 	release := make(chan struct{})
 
-	q := newPathQueue(func(rels []string) error {
+	q := newPathQueue(func(rels []string, removed map[string]bool) error {
 		mu.Lock()
 		calls = append(calls, append([]string(nil), rels...))
 		n := len(calls)
@@ -39,10 +40,10 @@ func TestPathQueueCoalescesWithoutLosingPaths(t *testing.T) {
 		return nil
 	}, t.Logf)
 
-	q.Add([]string{"a.txt"})
+	q.Add([]watcher.Change{{Path: "a.txt"}})
 	<-firstStarted
-	q.Add([]string{"b.txt", "c.txt"})
-	q.Add([]string{"c.txt", "d"}) // duplicate c.txt, plus a directory
+	q.Add([]watcher.Change{{Path: "b.txt"}, {Path: "c.txt"}})
+	q.Add([]watcher.Change{{Path: "c.txt"}, {Path: "d"}}) // duplicate c.txt, plus a directory
 	close(release)
 
 	deadline := time.Now().Add(2 * time.Second)

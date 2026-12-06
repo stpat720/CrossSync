@@ -155,8 +155,8 @@ func (n *Node) lookupFolderLocked(id string) *Folder {
 // queue: changed paths are scanned, coalesced, and a change that became syncable
 // kicks a round. Exits when the watcher is closed.
 func (n *Node) consumeWatcherChanges(id string, fw *folderWatch) {
-	q := newPathQueue(func(rels []string) error {
-		applied, err := n.ScanFolderPaths(id, rels)
+	q := newPathQueue(func(rels []string, removed map[string]bool) error {
+		applied, err := n.ScanFolderPathsWithRemovals(id, rels, removed)
 		if errors.Is(err, ErrFolderPaused) || errors.Is(err, ErrScanCancelled) {
 			return nil // paused folders are not an error
 		}
