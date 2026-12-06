@@ -272,3 +272,29 @@ and status refresh and 12 s is the pass. Still above the under-5-s Phase 2 targe
 the pass internals (settle read -> hashing -> rename/deletion -> apply -> publish)
 need per-stage timing to go further, since `walked 0` makes the phase label
 useless for a scope whose root is gone.
+
+### 6. Measured: a write cannot get in while a walk holds the folder
+
+Two observations from the 0.1.203 cycle, both on Tower during a full walk
+(`walked 753,024` of 1.17M):
+
+- **40 minutes, zero scoped passes.** A capture loop read the status every 20 s and
+  never saw `scoped.passes` leave 0. On an idle folder that is expected — no events,
+  no passes — but it also means `scoped.stages` cannot be sampled while the folder
+  is busy being walked.
+- **A one-file `POST /testdata` did not return within 300 s.** The same endpoint
+  returned in 16–400 ms over a 500-file batch when the walk was idle. So the cost is
+  not the write: it is waiting for the folder's scan lock.
+
+This is the "29 s pass-start stall" seen earlier, now bounded from above: the worst
+case is the remainder of the current walk, i.e. up to ~14 minutes on Tower. It also
+means the watcher's own pass is starved by the walk, which is the real reason a
+delete or an add measured from an external write can look slower than the pass that
+consumed it.
+
+Consequence for the plan: Phase 4 (parallel walking) shortens the walk and therefore
+shortens the starvation window, but the fix that removes it is letting a scoped pass
+run **concurrently** with the walk (they already have separate slots) without
+serialising on the same lock. That belongs at the top of the batch, ahead of the
+delta work: it is the difference between "detection in seconds" and "detection when
+the walk finishes", which is the requirement the user actually stated.
