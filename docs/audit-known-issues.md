@@ -202,3 +202,22 @@ So the next change must be narrower: confirm under an absent parent only when th
 change is not a rename candidate — no unclaimed add in this pass with the same
 (size, mtime) and content — rather than relying on `deferred` alone. Both tests
 must pass unchanged, plus the absent-parent test, before it ships.
+
+### 5d. Second attempt: keying the quick confirmation on the settle table is still not enough
+
+Tried the narrowed rule: confirm under an absent parent only when the stability
+gate is NOT holding a file with the same (size, mtime)
+(`unsettled[mtKey{size, modS, modNs}]`), on top of the existing `deferred` set.
+`TestRenameDeletionWaitsForSettleGate` and `TestScopedRenameDeletionDefersToo`
+still fail, which means neither signal contains the settling twin in the shape
+those tests build (a directory rename whose new files are inside the quiet
+window).
+
+That is the open question, and it must be answered by reading what
+`unsettledKeys(settle, nextSettle)` actually returns during a directory rename —
+its keys are the only thing standing between "confirm the delete immediately" and
+"publish the deletion half of a move". The rule itself is proven to work (both
+files confirmed in the first pass by the characterisation test); what is missing
+is a reliable "is this deletion a rename in flight" test.
+
+Until then, deletes stay walk-bound and the interval stays where it is.
