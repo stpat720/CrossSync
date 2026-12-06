@@ -739,7 +739,13 @@ func (s *Scanner) walkTrees(roots []string, visit fs.WalkDirFunc) error {
 }
 
 // dirCache answers "what does the index say about this name" a directory at a
-// time. The walk met 1.17M names and asked the index about each one; a range scan
+// time. NOT WIRED INTO THE WALK: measured on Tower it took the walk from 1,800 to
+// 858 entries/s, because ListDir's range covers every DESCENDANT of the directory
+// and the immediate-children filter happens in Go — so a top-level directory with
+// a few hundred thousand descendants had them all read to resolve a few hundred
+// names. The shape that would work is a batched point lookup (GetMany over the
+// names of one directory), not a range scan; kept here with its equivalence test
+// because the invariant it pins is the one any replacement must satisfy. The walk met 1.17M names and asked the index about each one; a range scan
 // per directory replaces ~200 point queries with one, which is the lever left once
 // the walk is already parallel. Misses fall through to a point lookup, so a
 // directory written during the pass still resolves.
@@ -807,7 +813,6 @@ func (s *Scanner) LastStages() Stages {
 func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sink func([]Change) error, removed map[string]bool) ([]Change, error) {
 	t0 := time.Now()
 	var walkMu sync.Mutex
-	dirs := newDirCache(s.ix)
 	emit := func(p Progress) {
 		if fn == nil {
 			return
@@ -972,14 +977,14 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		markLocked(&walkMu, seen, relSlash)
 
 		if d.IsDir() {
-			if _, ok := dirs.lookup(relSlash); !ok {
+			if _, ok, _ := s.ix.Get(relSlash); !ok {
 				appendLocked(&walkMu, &changes, Change{Kind: Added, Info: dirInfo(relSlash, info)})
 			}
 			return nil
 		}
 
 		if info.Mode()&os.ModeSymlink != 0 {
-			if _, ok := dirs.lookup(relSlash); !ok {
+			if _, ok, _ := s.ix.Get(relSlash); !ok {
 				appendLocked(&walkMu, &changes, Change{Kind: Added, Info: symlinkInfo(relSlash, info)})
 			}
 			return nil
@@ -989,7 +994,7 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		mt := info.ModTime()
 		mtS, mtNs := mt.Unix(), int32(mt.Nanosecond())
 
-		existing, ok := dirs.lookup(relSlash)
+		existing, ok, _ := s.ix.Get(relSlash)
 		kind := Added
 		prevKey := ""
 		if ok {
