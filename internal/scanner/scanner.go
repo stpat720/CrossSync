@@ -103,8 +103,13 @@ type Scanner struct {
 	ix         *index.Index
 	stageMu    sync.Mutex
 	lastStages Stages
-	ignore     *ignore.Matcher
-	include    *ignore.Matcher // include (whitelist) gate; nil = everything in scope
+	// walkWorkers is how many subtrees the walk reads at once. The walk is
+	// metadata-latency bound (1,354 entries/s on shfs, one FUSE round trip per
+	// directory), so overlapping directories is the lever the hash-worker pool
+	// cannot provide: hashing is already parallel, the tree read is not.
+	walkWorkers int
+	ignore      *ignore.Matcher
+	include     *ignore.Matcher // include (whitelist) gate; nil = everything in scope
 	// workers is the hash reader pool: how many files are read and hashed at
 	// the same time. Defaults to one per CPU (see New); the node overrides it
 	// from scan.hash_workers. Concurrency is the lever we own on a single
@@ -327,6 +332,7 @@ func (s *Scanner) SetForceHash(on bool) { s.forceHash.Store(on) }
 func New(root string, ix *index.Index, ig *ignore.Matcher) *Scanner {
 	return &Scanner{
 		root: root, ix: ix, ignore: ig, workers: runtime.NumCPU(),
+		walkWorkers: defaultWalkWorkers(),
 		settleScans: 2, settleSeconds: 10, deletionScans: 2,
 		crossScopePair: true,
 		nowFn:          func() int64 { return time.Now().Unix() },
@@ -546,6 +552,177 @@ func (s *Scanner) ScanScopeRemovalsWithProgress(scope []string, removed map[stri
 	return s.scanScoped(fn, scope, false, nil, removed)
 }
 
+// appendLocked and markLocked keep the shared accumulation of a parallel walk
+// honest. The file's stat must happen OUTSIDE the lock (it is the FUSE round
+// trip the workers exist to overlap); only the map/slice writes are serialised.
+func appendLocked[T any](mu *sync.Mutex, dst *[]T, v ...T) {
+	mu.Lock()
+	*dst = append(*dst, v...)
+	mu.Unlock()
+}
+
+func markLocked[K comparable](mu *sync.Mutex, m map[K]bool, k K) {
+	mu.Lock()
+	m[k] = true
+	mu.Unlock()
+}
+
+// defaultWalkWorkers is the walk concurrency used unless the node overrides it.
+// Four is deliberate: the win is overlapping FUSE round trips, and past a
+// handful of readers on one shfs disk the extra goroutines only add queue depth.
+func defaultWalkWorkers() int {
+	n := runtime.NumCPU()
+	if n > 4 {
+		n = 4
+	}
+	if n < 2 {
+		n = 1
+	}
+	return n
+}
+
+// SetWalkWorkers sets how many subtrees the walk reads concurrently (1 =
+// sequential). The caller tunes it from measurement: too many readers on shfs
+// move the bottleneck to the platter, so this is a knob, not a constant.
+func (s *Scanner) SetWalkWorkers(n int) {
+	if n < 1 {
+		n = 1
+	}
+	s.walkWorkers = n
+}
+
+// walkTrees reads the tree under roots, splitting each root into disjoint
+// subtrees and walking them concurrently when more than one worker is
+// configured. Entries are reported through visit exactly once: the root's own
+// entries (and the partition directories themselves) are visited in the calling
+// goroutine, and each partition's children in its worker, whose first callback
+// (the partition directory) is skipped because the caller already reported it.
+func (s *Scanner) walkTrees(roots []string, visit fs.WalkDirFunc) error {
+	if s.walkWorkers < 2 {
+		for _, root := range roots {
+			if err := filepath.WalkDir(root, visit); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	errCh := make(chan error, 16)
+	jobs := make(chan string, 64)
+	var wg sync.WaitGroup
+	for i := 0; i < s.walkWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for part := range jobs {
+				first := true
+				e := filepath.WalkDir(part, func(p string, d fs.DirEntry, err error) error {
+					if first {
+						first = false
+						if err != nil {
+							return visit(p, d, err)
+						}
+						return nil // the caller already reported the partition root
+					}
+					return visit(p, d, err)
+				})
+				if e != nil {
+					select {
+					case errCh <- e:
+					default:
+					}
+				}
+			}
+		}()
+	}
+	feed := func(parts []string) {
+		for _, p := range parts {
+			// Parts are slash-relative to the scanner root; the walker needs a
+			// filesystem path (a bare relative path would resolve against the
+			// process working directory and walk nothing).
+			jobs <- filepath.Join(s.root, filepath.FromSlash(p))
+		}
+	}
+	var feedErr error
+	for _, root := range roots {
+		rel, rerr := filepath.Rel(s.root, root)
+		if rerr != nil {
+			feedErr = rerr
+			break
+		}
+		relSlash := filepath.ToSlash(rel)
+		if relSlash == "." {
+			relSlash = ""
+		}
+		parts, perr := splitWalkRoots(root, relSlash, s.walkWorkers)
+		if perr != nil {
+			feedErr = perr
+			break
+		}
+		if len(parts) == 0 {
+			// Nothing below this root but files: one walk, no pool.
+			if err := filepath.WalkDir(root, visit); err != nil {
+				feedErr = err
+				break
+			}
+			continue
+		}
+		owned := make(map[string]bool, len(parts))
+		for _, p := range parts {
+			owned[p] = true
+		}
+		// The root's own entries. A subtree a worker will walk is reported here
+		// and not descended; a subtree the ignore/include rules PRUNE is
+		// reported and never handed to a worker, because a worker would descend
+		// into what the walk just decided to skip.
+		pruned := map[string]bool{}
+		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return visit(p, d, err)
+			}
+			r, e := filepath.Rel(s.root, p)
+			if e != nil {
+				return e
+			}
+			rs := filepath.ToSlash(r)
+			if rs == "." {
+				return visit(p, d, nil)
+			}
+			if owned[rs] {
+				if e := visit(p, d, nil); e != nil {
+					if e == filepath.SkipDir {
+						pruned[rs] = true
+						return filepath.SkipDir
+					}
+					return e
+				}
+				return filepath.SkipDir
+			}
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return visit(p, d, nil)
+		})
+		if err != nil {
+			feedErr = err
+			break
+		}
+		keep := parts[:0]
+		for _, p := range parts {
+			if !pruned[p] {
+				keep = append(keep, p)
+			}
+		}
+		feed(keep)
+	}
+	close(jobs)
+	wg.Wait()
+	close(errCh)
+	if feedErr != nil {
+		return feedErr
+	}
+	return <-errCh
+}
+
 // Stages is how long the last pass spent in each stage. Published on the folder
 // status so a slow pass can be located without a profiler: `walked 0` for a
 // scope whose root is gone makes the phase label useless, and a 12 s pass for 6
@@ -567,10 +744,14 @@ func (s *Scanner) LastStages() Stages {
 
 func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sink func([]Change) error, removed map[string]bool) ([]Change, error) {
 	t0 := time.Now()
+	var walkMu sync.Mutex
 	emit := func(p Progress) {
-		if fn != nil {
-			fn(p)
+		if fn == nil {
+			return
 		}
+		walkMu.Lock()
+		defer walkMu.Unlock()
+		fn(p)
 	}
 	seen := map[string]bool{}
 	var changes []Change
@@ -644,9 +825,12 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 			// never be mistaken for a mass deletion.
 			return filepath.SkipAll
 		}
+		walkMu.Lock()
 		walked++
-		if walked%64 == 0 {
-			emit(Progress{Phase: "walking", Walked: walked, IgnoredFiles: ignoredFiles, IgnoredBytes: ignoredBytes})
+		w, igf, igb := walked, ignoredFiles, ignoredBytes
+		walkMu.Unlock()
+		if w%64 == 0 {
+			emit(Progress{Phase: "walking", Walked: w, IgnoredFiles: igf, IgnoredBytes: igb})
 		}
 		rel, rerr := filepath.Rel(s.root, path)
 		if rerr != nil {
@@ -664,8 +848,10 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 			// bytes even though the index does not, and an operator needs to see
 			// them (a deleted-but-open file can park gigabytes here).
 			if info, ierr := d.Info(); ierr == nil {
+				walkMu.Lock()
 				ignoredFiles++
 				ignoredBytes += info.Size()
+				walkMu.Unlock()
 			}
 			return nil
 		}
@@ -678,11 +864,11 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		}
 		// Ignore rules first; ignored dirs are pruned entirely.
 		if ignored, rule := s.ignore.Match(relSlash, d.IsDir()); ignored {
-			seen[relSlash] = true
+			markLocked(&walkMu, seen, relSlash)
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
-			changes = append(changes, Change{
+			appendLocked(&walkMu, &changes, Change{
 				Kind: Skipped,
 				Info: &index.FileInfo{Name: relSlash, Type: index.TypeFile},
 				Rule: rule.Raw,
@@ -695,7 +881,7 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		// deeper descendants of a non-matching directory.
 		if s.include != nil {
 			if matched, _ := s.include.Match(relSlash, d.IsDir()); !matched {
-				seen[relSlash] = true
+				markLocked(&walkMu, seen, relSlash)
 				if !d.IsDir() {
 					// A regular file the gate excludes may be the
 					// destination of a rename that moved one of OUR files out
@@ -704,14 +890,14 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 						mt := info.ModTime()
 						k := mtKey{info.Size(), mt.Unix(), int32(mt.Nanosecond())}
 						if froms := gateByMT[k]; len(froms) == 1 {
-							gateCands = append(gateCands, gateCandidate{
+							appendLocked(&walkMu, &gateCands, gateCandidate{
 								from: froms[0], rel: relSlash, abs: path,
 								size: info.Size(), modS: mt.Unix(), modNs: int32(mt.Nanosecond()),
 								mode: uint32(info.Mode().Perm()),
 							})
 						}
 					}
-					changes = append(changes, Change{
+					appendLocked(&walkMu, &changes, Change{
 						Kind: Skipped,
 						Info: &index.FileInfo{Name: relSlash, Type: index.TypeFile},
 						Rule: "include",
@@ -720,18 +906,18 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 				return nil
 			}
 		}
-		seen[relSlash] = true
+		markLocked(&walkMu, seen, relSlash)
 
 		if d.IsDir() {
 			if _, ok, _ := s.ix.Get(relSlash); !ok {
-				changes = append(changes, Change{Kind: Added, Info: dirInfo(relSlash, info)})
+				appendLocked(&walkMu, &changes, Change{Kind: Added, Info: dirInfo(relSlash, info)})
 			}
 			return nil
 		}
 
 		if info.Mode()&os.ModeSymlink != 0 {
 			if _, ok, _ := s.ix.Get(relSlash); !ok {
-				changes = append(changes, Change{Kind: Added, Info: symlinkInfo(relSlash, info)})
+				appendLocked(&walkMu, &changes, Change{Kind: Added, Info: symlinkInfo(relSlash, info)})
 			}
 			return nil
 		}
@@ -764,7 +950,7 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		// makes an unchanged file a no-op.
 		first := now
 		if !gateOn || forceHash {
-			toHash = append(toHash, pending{
+			appendLocked(&walkMu, &toHash, pending{
 				rel: relSlash, abs: path, kind: kind,
 				size: sz, modS: mtS, modNs: mtNs, mode: uint32(info.Mode().Perm()),
 				first: first, prevKey: prevKey,
@@ -792,11 +978,13 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		// "agree" about a file that is still being written.
 		windowOpen := s.settleScans > 1 && s.settleSeconds > 0 && now-first < int64(s.settleSeconds)
 		if !aged && (count < s.settleScans || windowOpen) {
+			walkMu.Lock()
 			nextSettle[relSlash] = index.SettleState{Size: sz, ModS: mtS, ModNs: mtNs, Count: count, First: first}
-			inFlight = append(inFlight, InFlight{Name: relSlash, Size: sz, Since: first, Scans: count})
+			walkMu.Unlock()
+			appendLocked(&walkMu, &inFlight, InFlight{Name: relSlash, Size: sz, Since: first, Scans: count})
 			return nil // indexed, NOT hashed, NOT advertised
 		}
-		toHash = append(toHash, pending{
+		appendLocked(&walkMu, &toHash, pending{
 			rel: relSlash, abs: path, kind: kind,
 			size: sz, modS: mtS, modNs: mtNs, mode: uint32(info.Mode().Perm()),
 			first: first, prevKey: prevKey,
@@ -804,12 +992,7 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		return nil
 	}
 
-	var walkErr error
-	for _, root := range walkRoots {
-		if walkErr = filepath.WalkDir(root, visit); walkErr != nil {
-			break
-		}
-	}
+	walkErr := s.walkTrees(walkRoots, visit)
 	if walkErr != nil {
 		// A partial walk must never rewrite the settling table.
 		return changes, walkErr
@@ -840,7 +1023,7 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		// cheapRenames verifies a sample by hashing: a pause can land here too.
 		return nil, ErrScanCancelled
 	}
-	changes = append(changes, renames...)
+	appendLocked(&walkMu, &changes, renames...)
 
 	// Hash changed/added files in parallel.
 	hashTotal := len(toHash)
@@ -863,13 +1046,13 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		// finished, because the rest of its hashed work was never banked.
 		return nil, hashErr
 	}
-	changes = append(changes, hashed...)
+	appendLocked(&walkMu, &changes, hashed...)
 	// A file whose stat moved while it was being read is demoted to in-flight
 	// for this round: its post-hash stat starts a fresh run, so the next scan
 	// re-verifies it instead of trusting a self-inconsistent entry.
 	for _, d := range drifted {
 		nextSettle[d.rel] = d.state
-		inFlight = append(inFlight, InFlight{Name: d.rel, Size: d.state.Size, Since: d.state.First, Scans: d.state.Count})
+		appendLocked(&walkMu, &inFlight, InFlight{Name: d.rel, Size: d.state.Size, Since: d.state.First, Scans: d.state.Count})
 	}
 
 	// Deleted pass (only when the walk was clean).

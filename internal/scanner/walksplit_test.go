@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"crosssync/internal/ignore"
+	"crosssync/internal/index"
 )
 
 // TestSplitWalkRootsIsCompleteAndDisjoint is the property a parallel walk depends
@@ -113,7 +114,9 @@ func TestPartitionedScopesCoverTheWholeTree(t *testing.T) {
 	}
 	want := map[string]bool{}
 	for _, c := range whole {
-		if c.Info != nil && !c.Info.Deleted {
+		// FILES only: a directory entry is derived from its children, and a
+		// scoped pass is not required to re-announce one.
+		if c.Info != nil && !c.Info.Deleted && c.Info.Type != index.TypeDirectory {
 			want[c.Info.Name] = true
 		}
 	}
@@ -132,13 +135,24 @@ func TestPartitionedScopesCoverTheWholeTree(t *testing.T) {
 	}
 	s2 := New(root2, ix2, &ignore.Matcher{})
 	got := map[string]bool{}
+	// The walk covers the partitions plus the root's OWN files (the root
+	// directory itself is never a partition), so the union has to include them.
+	tops, err := os.ReadDir(root2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range tops {
+		if !e.IsDir() {
+			parts = append(parts, e.Name())
+		}
+	}
 	for _, p := range parts {
 		changes, err := s2.ScanScope([]string{p})
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, c := range changes {
-			if c.Info != nil && !c.Info.Deleted {
+			if c.Info != nil && !c.Info.Deleted && c.Info.Type != index.TypeDirectory {
 				got[c.Info.Name] = true
 			}
 		}
