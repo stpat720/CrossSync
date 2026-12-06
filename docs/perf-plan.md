@@ -110,3 +110,35 @@ starving on them. The remaining multiplier is O(index) WORK per round (full
 scans in rename detection and deletion planning), which is Phase 2. Phase 0 before everything: two wrong diagnoses in the session
 that produced this plan were both inferences that a measurement would have
 settled in minutes.
+
+## Working mode (from the 0.1.203 cycle)
+
+Deploying per change costs a Tower restart plus a ~13-minute startup walk of
+1.17M entries, and that wait has been the bottleneck in this programme, not the
+code. From here: implement and verify locally (unit tests, `go test ./internal/...`,
+lint), commit to the branch, and push/deploy ONE batch when several items are
+green. No per-change deploys.
+
+The stage timings shipped in 0.1.203 publish themselves on the next natural
+scoped pass, so the data for the next decision arrives without a deploy at all.
+
+### Next batch
+
+1. **Stage-led fix** — read `scoped.stages` from a real pass and fix whichever
+   stage owns the 12 s (settle read, walk, rename, delete, publish). Instrument
+   before changing anything; three earlier guesses at the deletion rule were
+   wrong and each cost a test cycle.
+2. **Phase 3 — remote block delta for large files.** Today a modified multi-GB
+   .max/.blend is re-sent whole. Plan: a rolling block index (content-defined
+   chunks) stored beside the file hash, a request/response pair on the sync
+   protocol, and the receiver assembling into the temp file it already uses. The
+   settle gate is untouched: a delta still lands as a temp file and is renamed
+   into place.
+3. **Phase 4 — parallel walking.** The walk is one goroutine over shfs at
+   ~1,354 entries/s. Split the tree at a shallow depth into N subtrees walked
+   concurrently, with per-directory reads batched (single `Readdir` per
+   directory rather than a stat per entry). Both changes are local to the
+   scanner; the settle gate, rename detection and deletion confirmation are
+   unchanged because they operate on the resulting change set.
+4. **Phase 5 — nightly chaos** on the pair, scoped to `testdata/`, with the
+   guard rails already in `cmd/audit`.
