@@ -30,8 +30,13 @@ func TestSplitWalkRootsIsCompleteAndDisjoint(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parts=%d: %v", parts, err)
 		}
-		if len(got) > parts {
-			t.Fatalf("parts=%d: %d partitions, want <= %d", parts, len(got), parts)
+		if len(got) == 0 {
+			t.Fatalf("parts=%d: no partitions", parts)
+		}
+		// The part list is NOT trimmed to the worker count: dropping parts to fit
+		// the pool leaves whole subtrees unwalked, which reads as mass deletion.
+		if len(got) > 6 {
+			t.Fatalf("parts=%d: %d partitions for a 6-subdirectory tree", parts, len(got))
 		}
 		seen := map[string]bool{}
 		var walk func(rel string)

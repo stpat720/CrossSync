@@ -576,14 +576,14 @@ func defaultWalkWorkers() int {
 	// workers keep running while one is parked — they fail on CI for that reason.
 	// The pool is exercised explicitly by TestParallelWalkMatchesSequential and
 	// is switched on per node once that is done.
-	// HOTFIX: off until the wedge below is solved. On Tower 0.1.212 the walk
-	// reported walked=28043 of 1.17M, flipped to the deleting phase and never
-	// finished — a partial coverage set is exactly what must never reach deletion
-	// confirmation, and the pass did not return even after the folder was paused.
-	// The pool's tests are green, so the fault is in the interaction with the live
-	// pass (most likely the shared accumulation or the jobs channel), and it is
-	// not worth a second production incident to find it live.
-	return 1
+	n := runtime.NumCPU()
+	if n > 4 {
+		n = 4
+	}
+	if n < 2 {
+		n = 1
+	}
+	return n
 }
 
 // SetWalkWorkers sets how many subtrees the walk reads concurrently (1 =

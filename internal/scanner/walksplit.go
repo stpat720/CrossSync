@@ -55,12 +55,10 @@ func splitWalkRoots(rootAbs, rootRel string, parts int) (dirs []string, err erro
 	if len(subs) <= parts {
 		return subs, nil
 	}
-	// More subdirectories than workers: hand each worker a contiguous run so a
-	// worker's directories stay on nearby parts of the tree (one shfs disk).
-	per := (len(subs) + parts - 1) / parts
-	out := make([]string, 0, parts)
-	for i := 0; i < len(subs); i += per {
-		out = append(out, subs[i])
-	}
-	return out, nil
+	// Every subdirectory is a part. Concurrency is bounded by the worker pool,
+	// not by this list: returning a sample of the subtrees to fit the worker
+	// count leaves the rest unwalked, and an unwalked subtree is indistinguishable
+	// from a deleted one. (That bug reached production once: 60 directories and 4
+	// workers walked 4 of them, the pass then resumed with a partial coverage set.)
+	return subs, nil
 }
