@@ -108,8 +108,13 @@ type Scanner struct {
 	// directory), so overlapping directories is the lever the hash-worker pool
 	// cannot provide: hashing is already parallel, the tree read is not.
 	walkWorkers int
-	ignore      *ignore.Matcher
-	include     *ignore.Matcher // include (whitelist) gate; nil = everything in scope
+	// prefetchLookups resolves a directory's index rows in one batched query
+	// (index.GetMany) instead of one point lookup per entry. Off by default until
+	// it is measured: the last attempt at cutting per-entry index cost made the
+	// live walk twice as slow.
+	prefetchLookups bool
+	ignore          *ignore.Matcher
+	include         *ignore.Matcher // include (whitelist) gate; nil = everything in scope
 	// workers is the hash reader pool: how many files are read and hashed at
 	// the same time. Defaults to one per CPU (see New); the node overrides it
 	// from scan.hash_workers. Concurrency is the lever we own on a single
@@ -332,8 +337,9 @@ func (s *Scanner) SetForceHash(on bool) { s.forceHash.Store(on) }
 func New(root string, ix *index.Index, ig *ignore.Matcher) *Scanner {
 	return &Scanner{
 		root: root, ix: ix, ignore: ig, workers: runtime.NumCPU(),
-		walkWorkers: defaultWalkWorkers(),
-		settleScans: 2, settleSeconds: 10, deletionScans: 2,
+		walkWorkers:     defaultWalkWorkers(),
+		prefetchLookups: true,
+		settleScans:     2, settleSeconds: 10, deletionScans: 2,
 		crossScopePair: true,
 		nowFn:          func() int64 { return time.Now().Unix() },
 	}
@@ -586,6 +592,63 @@ func defaultWalkWorkers() int {
 	return n
 }
 
+// SetPrefetchLookups selects batched per-directory index lookups.
+func (s *Scanner) SetPrefetchLookups(on bool) { s.prefetchLookups = on }
+
+// prefetcher answers index questions a directory at a time: it lists the
+// directory (a readdir the walker has already paid for once) and resolves every
+// name it holds in one index.GetMany. Point lookups remain the fallback for
+// anything the listing did not cover, so a file created mid-pass still resolves.
+type prefetcher struct {
+	mu   sync.Mutex
+	m    map[string]map[string]*index.FileInfo
+	ix   *index.Index
+	root string
+}
+
+func newPrefetcher(root string, ix *index.Index) *prefetcher {
+	return &prefetcher{m: map[string]map[string]*index.FileInfo{}, ix: ix, root: root}
+}
+
+func (p *prefetcher) lookup(name string) (*index.FileInfo, bool, error) {
+	dir := ""
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		dir = name[:i]
+	}
+	p.mu.Lock()
+	m, ok := p.m[dir]
+	p.mu.Unlock()
+	if !ok {
+		entries, err := os.ReadDir(filepath.Join(p.root, filepath.FromSlash(dir)))
+		if err != nil {
+			return p.ix.Get(name)
+		}
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if dir == "" {
+				names = append(names, e.Name())
+			} else {
+				names = append(names, dir+"/"+e.Name())
+			}
+		}
+		loaded, err := p.ix.GetMany(names)
+		if err != nil {
+			return p.ix.Get(name)
+		}
+		m = loaded
+		p.mu.Lock()
+		if len(p.m) > 4096 {
+			p.m = map[string]map[string]*index.FileInfo{}
+		}
+		p.m[dir] = m
+		p.mu.Unlock()
+	}
+	if fi, ok := m[name]; ok {
+		return fi, true, nil
+	}
+	return p.ix.Get(name)
+}
+
 // SetWalkWorkers sets how many subtrees the walk reads concurrently (1 =
 // sequential). The caller tunes it from measurement: too many readers on shfs
 // move the bottleneck to the platter, so this is a knob, not a constant.
@@ -813,6 +876,11 @@ func (s *Scanner) LastStages() Stages {
 func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sink func([]Change) error, removed map[string]bool) ([]Change, error) {
 	t0 := time.Now()
 	var walkMu sync.Mutex
+	lookup := func(name string) (*index.FileInfo, bool, error) { return s.ix.Get(name) }
+	if s.prefetchLookups {
+		pf := newPrefetcher(s.root, s.ix)
+		lookup = pf.lookup
+	}
 	emit := func(p Progress) {
 		if fn == nil {
 			return
@@ -977,14 +1045,14 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		markLocked(&walkMu, seen, relSlash)
 
 		if d.IsDir() {
-			if _, ok, _ := s.ix.Get(relSlash); !ok {
+			if _, ok, _ := lookup(relSlash); !ok {
 				appendLocked(&walkMu, &changes, Change{Kind: Added, Info: dirInfo(relSlash, info)})
 			}
 			return nil
 		}
 
 		if info.Mode()&os.ModeSymlink != 0 {
-			if _, ok, _ := s.ix.Get(relSlash); !ok {
+			if _, ok, _ := lookup(relSlash); !ok {
 				appendLocked(&walkMu, &changes, Change{Kind: Added, Info: symlinkInfo(relSlash, info)})
 			}
 			return nil
@@ -994,7 +1062,7 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		mt := info.ModTime()
 		mtS, mtNs := mt.Unix(), int32(mt.Nanosecond())
 
-		existing, ok, _ := s.ix.Get(relSlash)
+		existing, ok, _ := lookup(relSlash)
 		kind := Added
 		prevKey := ""
 		if ok {
