@@ -55,3 +55,27 @@ func TestParallelWalkMatchesSequential(t *testing.T) {
 		t.Fatalf("expected the whole tree, got %d entries", len(seq))
 	}
 }
+
+// TestScopeNamingASingleFileWithWorkers is the regression for the pool's first
+// real bug: a scope entry may be a FILE (a watcher event for one saved file), and
+// splitting it with os.ReadDir returns ENOTDIR — so the scoped pass failed with
+// "not a directory" instead of scanning. Only a directory may be split.
+func TestScopeNamingASingleFileWithWorkers(t *testing.T) {
+	root, ix := setup(t)
+	writeFile(t, root, "dir/file.bin", "content")
+	s := New(root, ix, &ignore.Matcher{})
+	s.SetWalkWorkers(8)
+	changes, err := s.ScanScope([]string{"dir/file.bin"})
+	if err != nil {
+		t.Fatalf("scoped pass over a file path: %v", err)
+	}
+	found := false
+	for _, c := range changes {
+		if c.Info != nil && c.Info.Name == "dir/file.bin" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("file named by the scope was not scanned: %v", changes)
+	}
+}

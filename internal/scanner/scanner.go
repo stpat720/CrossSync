@@ -576,7 +576,14 @@ func defaultWalkWorkers() int {
 	// workers keep running while one is parked — they fail on CI for that reason.
 	// The pool is exercised explicitly by TestParallelWalkMatchesSequential and
 	// is switched on per node once that is done.
-	return 1
+	n := runtime.NumCPU()
+	if n > 4 {
+		n = 4
+	}
+	if n < 2 {
+		n = 1
+	}
+	return n
 }
 
 // SetWalkWorkers sets how many subtrees the walk reads concurrently (1 =
@@ -642,6 +649,16 @@ func (s *Scanner) walkTrees(roots []string, visit fs.WalkDirFunc) error {
 	}
 	var feedErr error
 	for _, root := range roots {
+		// A scope may name a FILE (a watcher event for one saved file). Only a
+		// directory can be split; reading one as a directory is ENOTDIR, which
+		// is exactly the error a scoped pass would report instead of scanning.
+		if fi, serr := os.Stat(root); serr != nil || !fi.IsDir() {
+			if err := filepath.WalkDir(root, visit); err != nil {
+				feedErr = err
+				break
+			}
+			continue
+		}
 		rel, rerr := filepath.Rel(s.root, root)
 		if rerr != nil {
 			feedErr = rerr
