@@ -5,6 +5,8 @@ import (
 	"sort"
 	std "sync"
 	"time"
+
+	"crosssync/internal/scanner"
 )
 
 // ScanStatus is the live or last-known state of a scan for one folder. It
@@ -61,6 +63,9 @@ type ScopedScanStatus struct {
 	Passes    int64  `json:"passes"`   // completed scoped passes since start
 	Finished  int64  `json:"finished"` // unix seconds the last scoped pass finished
 	Error     string `json:"error"`    // error text from the last scoped pass, if any
+	// Stages breaks the last pass down by stage, so a slow one can be located
+	// from the status API instead of a profiler (see scanner.Stages).
+	Stages scanner.Stages `json:"stages,omitempty"`
 }
 
 // SyncActivity is the live/last-known state of peer sync sessions.
@@ -187,6 +192,9 @@ func (n *Node) endScopedScan(id string, changed int, err error) {
 	st.Scoped.Finished = time.Now().Unix()
 	st.Scoped.Changed = changed
 	st.Scoped.Passes++
+	if f, ok := n.lookupFolder(id); ok {
+		st.Scoped.Stages = f.Scanner.LastStages()
+	}
 	switch {
 	case errors.Is(err, ErrScanCancelled):
 		st.Scoped.Phase = "cancelled"

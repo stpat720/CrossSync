@@ -99,10 +99,12 @@ type InFlight struct {
 
 // Scanner diffs a folder tree against its index.
 type Scanner struct {
-	root    string
-	ix      *index.Index
-	ignore  *ignore.Matcher
-	include *ignore.Matcher // include (whitelist) gate; nil = everything in scope
+	root       string
+	ix         *index.Index
+	stageMu    sync.Mutex
+	lastStages Stages
+	ignore     *ignore.Matcher
+	include    *ignore.Matcher // include (whitelist) gate; nil = everything in scope
 	// workers is the hash reader pool: how many files are read and hashed at
 	// the same time. Defaults to one per CPU (see New); the node overrides it
 	// from scan.hash_workers. Concurrency is the lever we own on a single
@@ -544,7 +546,27 @@ func (s *Scanner) ScanScopeRemovalsWithProgress(scope []string, removed map[stri
 	return s.scanScoped(fn, scope, false, nil, removed)
 }
 
+// Stages is how long the last pass spent in each stage. Published on the folder
+// status so a slow pass can be located without a profiler: `walked 0` for a
+// scope whose root is gone makes the phase label useless, and a 12 s pass for 6
+// changes is not something to guess at.
+type Stages struct {
+	SettleMs  int64 `json:"settle_ms"`
+	WalkMs    int64 `json:"walk_ms"` // walk + hashing of in-scope entries
+	RenameMs  int64 `json:"rename_ms"`
+	DeleteMs  int64 `json:"delete_ms"`
+	PublishMs int64 `json:"publish_ms"` // settle + missing tables, apply, events
+}
+
+// LastStages is the stage breakdown of the most recent pass.
+func (s *Scanner) LastStages() Stages {
+	s.stageMu.Lock()
+	defer s.stageMu.Unlock()
+	return s.lastStages
+}
+
 func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sink func([]Change) error, removed map[string]bool) ([]Change, error) {
+	t0 := time.Now()
 	emit := func(p Progress) {
 		if fn != nil {
 			fn(p)
@@ -562,6 +584,8 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 	if serr != nil {
 		settle = map[string]index.SettleState{}
 	}
+	var stages Stages
+	stages.SettleMs = time.Since(t0).Milliseconds()
 	nextSettle := map[string]index.SettleState{}
 	var inFlight []InFlight
 	now := s.now()
@@ -850,6 +874,7 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 
 	// Deleted pass (only when the walk was clean).
 	emit(Progress{Phase: "deleting", Walked: walked, HashDone: hashTotal, HashTotal: hashTotal, IgnoredFiles: ignoredFiles, IgnoredBytes: ignoredBytes})
+	stages.WalkMs = time.Since(t0).Milliseconds() - stages.SettleMs
 	changes = s.detectRenames(changes, seen, claimed, collapseGateCands(gateCands), inScope, len(scope) > 0, scope)
 	// A scoped pass may never TOMBSTONE a path it did not look at: everything
 	// outside its scope is "not walked", not "gone". detectRenames already
@@ -863,6 +888,7 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 	// Rename pairing already ran (above) on the same "absent from the walk" set,
 	// so a move is still detected on the FIRST scan; only the deletions that
 	// were not part of a rename wait for confirmation.
+	stages.RenameMs = time.Since(t0).Milliseconds() - stages.SettleMs - stages.WalkMs
 	changes = s.confirmDeletions(changes, now, inScope, unsettledKeys(settle, nextSettle), len(scope) > 0, removed)
 	// Last probe before any persistent state is written: a pause that landed
 	// during the deletion pass must not restamp the settle/missing tables for a
@@ -876,7 +902,13 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 	// nextSettle. The write is a MERGE for overlapping passes (see
 	// publishSettle): a walk that started before a scoped pass wrote a row must
 	// not drop that row on its way out.
+	stages.DeleteMs = time.Since(t0).Milliseconds() - stages.SettleMs - stages.WalkMs - stages.RenameMs
+	tStage := time.Now()
 	s.publishSettle(settle, nextSettle, inScope, len(scope) > 0)
+	stages.PublishMs = time.Since(tStage).Milliseconds()
+	s.stageMu.Lock()
+	s.lastStages = stages
+	s.stageMu.Unlock()
 	// The published in-flight set drives "never pull or delete a file that is
 	// being written". Each pass kind replaces only its own set, and LastInFlight
 	// unions them (see publishInFlight): a scoped pass keeps its previous
