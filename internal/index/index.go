@@ -87,6 +87,14 @@ type Index struct {
 	stmtMu  sync.Mutex
 	getStmt *sql.Stmt
 	putStmt *sql.Stmt
+	// statsMu guards the cached folder aggregate. Stats() is six SUM(CASE ...)
+	// expressions plus two LIKE '%…%' predicates over the whole files table —
+	// measured at 2.9 s on the live 1.17M-row index, and the status refresher
+	// called it every 5 s whether or not anything had changed.
+	statsMu     sync.Mutex
+	statsCache  Stats
+	statsWrites int64 // ix.writes value the cache was computed at
+	statsAt     time.Time
 }
 
 const selectFileCols = `SELECT name,size,modified_s,modified_ns,mode,type,deleted,invalid,version,sequence,block_size,blocks FROM files WHERE name=?`
@@ -360,6 +368,18 @@ type Stats struct {
 // substring that marks a conflict copy (e.g. the .sync-conflict- suffix);
 // only live (non-deleted) names containing it count as conflicts.
 func (ix *Index) Stats(conflictSubstr string) (Stats, error) {
+	// Serve from cache while nothing has been written since the last
+	// computation. The figure only changes when the files table does, and the
+	// status poller asks every few seconds: measured, an uncached call is 2.9 s
+	// of table scan on a 1.17M-row index, i.e. a permanent background tax for a
+	// number that had not moved.
+	ix.statsMu.Lock()
+	if ix.statsWrites != 0 && ix.statsWrites == ix.writes.Load() && time.Since(ix.statsAt) < statsCacheTTL {
+		st := ix.statsCache
+		ix.statsMu.Unlock()
+		return st, nil
+	}
+	ix.statsMu.Unlock()
 	var st Stats
 	like := "%" + conflictSubstr + "%"
 	err := ix.db.QueryRow(`SELECT
@@ -371,8 +391,21 @@ func (ix *Index) Stats(conflictSubstr string) (Stats, error) {
 		COALESCE(SUM(CASE WHEN deleted=0 AND name LIKE ? THEN size ELSE 0 END),0)
 		FROM files`, like, like).
 		Scan(&st.Files, &st.Size, &st.Directories, &st.Tombstones, &st.ConflictFiles, &st.ConflictBytes)
-	return st, err
+	if err != nil {
+		return st, err
+	}
+	ix.statsMu.Lock()
+	ix.statsCache = st
+	ix.statsWrites = ix.writes.Load()
+	ix.statsAt = time.Now()
+	ix.statsMu.Unlock()
+	return st, nil
 }
+
+// statsCacheTTL bounds how stale an UNCHANGED aggregate may be. Any write to the
+// files table invalidates it immediately (statsWrites), so this only limits how
+// often an idle folder recomputes a number that cannot have changed.
+const statsCacheTTL = 10 * time.Minute
 
 // IntegrityCheck runs SQLite's integrity check (full page verification).
 // It is comparatively slow on large databases, so prefer QuickCheck for a
