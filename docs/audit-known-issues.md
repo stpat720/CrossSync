@@ -319,3 +319,24 @@ are now event-driven (watcher Remove/Write carried end to end), so a walk is onl
 needed to recover missed events and to confirm drift. At ~1,700 entries/s a pass is
 ~11.5 min, and the current cadence (full_interval 3 m, capped by full_max) runs it
 almost continuously — which is also what starves writes and scoped passes behind it.
+
+### 8. Walk curve (Tower, live folder, 1.17M entries)
+
+| build | workers | entries/s |
+| --- | --- | --- |
+| 0.1.210 baseline | 1 | 1,354 |
+| 0.1.216 pool | 4 | 1,690–1,800 |
+| 0.1.225 | 8 | 1,618 |
+| 0.1.226 stat cuts | 8 | 1,782 |
+
+More workers than 4 make it WORSE: shfs saturates at ~4 concurrent readers (FUSE's
+in-flight cap plus its serialised merge), so the +33% from 1→4 was the whole of that
+direction's headroom. The stat cuts (no stat for ignored entries, none for indexed
+directories) recovered the 8-worker regression and are the last change that paid:
+1,354 → 1,782 = **+32%**.
+
+The floor is arithmetic: 1.17M `lstat`s at the share's ~0.6 ms round trip = ~11 min,
+and neither concurrency nor index shape moves it. Beating it needs fewer calls, not
+faster ones — readdirplus/attr_timeout on the mount (kernel answers the stat from
+cache), directory-mtime pruning (skip subtrees nothing touched), or per-disk scanning
+for the walk only, with a fuse-walk verifier, leaving all file I/O on /mnt/user.
