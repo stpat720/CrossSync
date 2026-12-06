@@ -242,3 +242,20 @@ unchanged.
 
 Tests: `TestWatcherReportsRemoval`, `TestWatcherRemovalConfirmsInOnePass`,
 `TestUnreportedRemovalStillWaits` (no report = old behaviour).
+
+### 5f. Verified live (0.1.198): deletes 28 s, was 15+ minutes
+
+Same test that failed before (seed 5 files, delete the directory, watch the index):
+
+```
+11:42:37  seeded 5 files -> indexed
+11:44:18  directory deleted
+11:44:46  index dropped the entries   -> 28 s
+```
+
+The scoped pass that consumed it ran 11:44:13 -> 11:44:30 (17 s, 6 changes). So the
+remaining latency is the PASS, not the confirmation rule: 28 s total against a
+Phase 2 target of under 5 s. The pass reports `walked 0` for its whole duration
+because the scope root is gone, which makes the phase labels useless for this
+shape — the next instrument is per-stage timing inside the pass (start -> settle
+read -> apply -> publish), since the delete itself is now decided in one pass.
