@@ -571,14 +571,12 @@ func markLocked[K comparable](mu *sync.Mutex, m map[K]bool, k K) {
 // Four is deliberate: the win is overlapping FUSE round trips, and past a
 // handful of readers on one shfs disk the extra goroutines only add queue depth.
 func defaultWalkWorkers() int {
-	n := runtime.NumCPU()
-	if n > 4 {
-		n = 4
-	}
-	if n < 2 {
-		n = 1
-	}
-	return n
+	// STAGED ROLLOUT: 1 until the concurrency tests that park a walk mid-pass
+	// (internal/node concurrent_scan_test.go) are adapted to a walk whose other
+	// workers keep running while one is parked — they fail on CI for that reason.
+	// The pool is exercised explicitly by TestParallelWalkMatchesSequential and
+	// is switched on per node once that is done.
+	return 1
 }
 
 // SetWalkWorkers sets how many subtrees the walk reads concurrently (1 =
