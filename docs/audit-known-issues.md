@@ -298,3 +298,24 @@ run **concurrently** with the walk (they already have separate slots) without
 serialising on the same lock. That belongs at the top of the batch, ahead of the
 delta work: it is the difference between "detection in seconds" and "detection when
 the walk finishes", which is the requirement the user actually stated.
+
+### 7. Walk throughput: three levers measured, one worked
+
+All on Tower, same folder, same conditions (1.17M entries):
+
+| change | entries/s | vs baseline |
+| --- | --- | --- |
+| baseline, single walker, point lookups | 1,354 | — |
+| + worker pool (4) | 1,690–1,800 | **+33%** |
+| + per-directory range scan (`ListDir`) | 858 | **−50%** (reverted) |
+| + per-directory batched `IN` lookups (`GetMany`) | 1,501–1,652 | ~0 (noise) |
+
+Conclusion: the walk is bound by shfs metadata throughput, not by our code. Parallelism
+helped because it overlapped FUSE round trips; neither index shape moved the needle,
+and the range scan actively hurt because it reads every descendant of a directory.
+
+The lever left is not making the walk faster but making it RARER. Deletions and adds
+are now event-driven (watcher Remove/Write carried end to end), so a walk is only
+needed to recover missed events and to confirm drift. At ~1,700 entries/s a pass is
+~11.5 min, and the current cadence (full_interval 3 m, capped by full_max) runs it
+almost continuously — which is also what starves writes and scoped passes behind it.
