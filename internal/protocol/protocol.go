@@ -52,6 +52,13 @@ const (
 	// does not force the next round to re-send a million entries. Appended
 	// for the same reason as MsgEvent.
 	MsgIndexAck
+	// Delta messages (protocol rev >= 4) carry a large file's changed chunks
+	// instead of the whole file. Appended for the same reason as MsgEvent:
+	// a peer that does not know them never receives them.
+	MsgDeltaIndex
+	MsgDeltaPlan
+	MsgDeltaChunk
+	MsgDeltaEnd
 )
 
 func (t MsgType) String() string {
@@ -80,6 +87,14 @@ func (t MsgType) String() string {
 		return "event"
 	case MsgIndexAck:
 		return "index-ack"
+	case MsgDeltaIndex:
+		return "delta-index"
+	case MsgDeltaPlan:
+		return "delta-plan"
+	case MsgDeltaChunk:
+		return "delta-chunk"
+	case MsgDeltaEnd:
+		return "delta-end"
 	default:
 		return fmt.Sprintf("unknown(%d)", int(t))
 	}
@@ -101,6 +116,10 @@ type Message struct {
 	Event *EventMsg `json:"event,omitempty"`
 	// IndexAck confirms a received index (protocol rev >= 3). See MsgIndexAck.
 	IndexAck *IndexAckMsg `json:"index_ack,omitempty"`
+	// Delta carries the chunk-level transfer for a large modified file
+	// (protocol rev >= 4). One field holds whichever delta message this
+	// frame is, discriminated by Type.
+	Delta *DeltaMsg `json:"delta,omitempty"`
 }
 
 // IndexAckMsg acknowledges a folder's index: "I have merged your entries up to
@@ -111,6 +130,35 @@ type IndexAckMsg struct {
 	Folder  string `json:"folder"`
 	IndexID string `json:"index_id"`
 	MaxSeq  int64  `json:"max_seq"`
+}
+
+// DeltaMsg is one step of a chunked transfer for a file the receiver already has
+// in an older version.
+//
+// The receiver drives: it holds the old copy, so it is the side that knows which
+// chunks can be reused. It sends Hash (the chunk hashes of its copy); the sender
+// answers with a Plan (the order the file's chunks must be laid down in) and then
+// the Chunks the receiver lacks. Ending marks the file complete, and the receiver
+// verifies the whole-file hash before renaming into place — a delta that does not
+// verify falls back to a full send rather than publishing a mixed file.
+type DeltaMsg struct {
+	Folder string `json:"folder"`
+	Path   string `json:"path"`
+	Phase  string `json:"phase"` // index | plan | chunk | end
+
+	// index
+	BaseHash string   `json:"base_hash,omitempty"` // hash of the receiver's copy
+	Hashes   []uint64 `json:"hashes,omitempty"`
+
+	// plan
+	Plan  []int32 `json:"plan,omitempty"` // chunk lengths in order; -1 = reuse receiver chunk (Index)
+	Reuse []int32 `json:"reuse,omitempty"`
+
+	// chunk
+	Seq   int32  `json:"seq,omitempty"`
+	Data  []byte `json:"data,omitempty"`
+	Total int64  `json:"total,omitempty"`
+	Full  string `json:"full_hash,omitempty"` // whole-file hash the receiver must end up with
 }
 
 // Hello identifies a device at connection start.
