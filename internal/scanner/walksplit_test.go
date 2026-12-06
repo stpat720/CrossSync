@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"sort"
 	"testing"
+
+	"crosssync/internal/ignore"
 )
 
 // TestSplitWalkRootsIsCompleteAndDisjoint is the property a parallel walk depends
@@ -89,6 +91,61 @@ func TestSplitWalkRootsSkipsSymlinks(t *testing.T) {
 	for _, p := range got {
 		if p == "link" {
 			t.Fatalf("partition followed a symlink out of the root: %v", got)
+		}
+	}
+}
+
+// TestPartitionedScopesCoverTheWholeTree is the acceptance test a worker pool has
+// to satisfy, written before the pool exists so the property is fixed first: an
+// add reported by one full walk must equal the union of the adds reported by a
+// walk of each partition. Scoped passes already have the semantics the pool will
+// use, so this runs today against the sequential walker.
+func TestPartitionedScopesCoverTheWholeTree(t *testing.T) {
+	root, ix := setup(t)
+	for _, f := range []string{"a/1.bin", "a/2.bin", "b/3.bin", "b/c/4.bin", "d.bin"} {
+		writeFile(t, root, f, "content-"+f)
+	}
+	s := New(root, ix, &ignore.Matcher{})
+
+	whole, err := s.Scan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{}
+	for _, c := range whole {
+		if c.Info != nil && !c.Info.Deleted {
+			want[c.Info.Name] = true
+		}
+	}
+
+	parts, err := splitWalkRoots(root, "", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) < 2 {
+		t.Fatalf("expected several partitions, got %v", parts)
+	}
+
+	root2, ix2 := setup(t)
+	for _, f := range []string{"a/1.bin", "a/2.bin", "b/3.bin", "b/c/4.bin", "d.bin"} {
+		writeFile(t, root2, f, "content-"+f)
+	}
+	s2 := New(root2, ix2, &ignore.Matcher{})
+	got := map[string]bool{}
+	for _, p := range parts {
+		changes, err := s2.ScanScope([]string{p})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range changes {
+			if c.Info != nil && !c.Info.Deleted {
+				got[c.Info.Name] = true
+			}
+		}
+	}
+	for name := range want {
+		if !got[name] {
+			t.Fatalf("%s reported by the full walk but by no partition", name)
 		}
 	}
 }
