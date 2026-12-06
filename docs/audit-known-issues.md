@@ -221,3 +221,24 @@ files confirmed in the first pass by the characterisation test); what is missing
 is a reliable "is this deletion a rename in flight" test.
 
 Until then, deletes stay walk-bound and the interval stays where it is.
+
+### 5e. FIXED (0.1.198): the watcher knew the path was unlinked and threw it away
+
+Root cause, in code: `internal/watcher/watcher.go` branched on
+`ev.Op&(fsnotify.Remove|fsnotify.Rename)` to drop the watch, then flattened the
+event to `w.pending[rel] = true`. Downstream a deletion and a creation were the
+same string, so a deletion was only ever absence — and absence is ambiguous, so
+the gate demanded two observations that a watcher pass never produces.
+
+The operation is now carried end to end: `watcher.Change{Path, Removed}` ->
+`pathQueue` (a later Create/Write clears the bit) -> `ScanFolderPathsWithRemovals`
+-> `ScanScopeRemovalsWithProgress` -> `confirmDeletions`, where a path the kernel
+reported removed (or one under such a path) skips the second observation.
+
+The rename guarantee is untouched and is now precise by construction: a directory
+rename arrives as Rename/Create, never Remove, so the old half keeps the ordinary
+two-look rule and a settling twin keeps it deferred. Both rename-defer tests pass
+unchanged.
+
+Tests: `TestWatcherReportsRemoval`, `TestWatcherRemovalConfirmsInOnePass`,
+`TestUnreportedRemovalStillWaits` (no report = old behaviour).
