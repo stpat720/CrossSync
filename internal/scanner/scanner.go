@@ -1003,13 +1003,12 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		// dirent type, both of which WalkDir already has. This used to stat every
 		// ignored entry first, and on shfs a stat is a ~0.6 ms round trip — the
 		// single largest cost in the walk.
-		info, ierr := d.Info()
-		if ierr != nil {
-			if errors.Is(ierr, os.ErrNotExist) {
-				return nil
-			}
-			return ierr
-		}
+		// Ignore rules BEFORE the stat: matching needs only the name and the
+		// dirent type, both of which WalkDir already carries. Every ignored entry
+		// used to pay a full FUSE round trip first, and on shfs that round trip is
+		// the single most expensive thing the walk does (~0.6 ms of the ~0.59 ms
+		// per-entry cost measured on Tower).
+		//
 		// Ignore rules first; ignored dirs are pruned entirely.
 		if ignored, rule := s.ignore.Match(relSlash, d.IsDir()); ignored {
 			markLocked(&walkMu, seen, relSlash)
@@ -1022,6 +1021,33 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 				Rule: rule.Raw,
 			})
 			return nil
+		}
+		// A directory the index already knows needs no stat at all: the walk does
+		// not track directory mtimes, so the only thing the stat supplied was the
+		// permission bits, which matter only when the directory is NEW. With no
+		// include gate there is nothing between here and the answer; with a gate the
+		// gate decides first (below), so this shortcut is limited to the plain case.
+		if s.include == nil && d.IsDir() {
+			markLocked(&walkMu, seen, relSlash)
+			if _, ok, _ := lookup(relSlash); ok {
+				return nil
+			}
+			info, ierr := d.Info()
+			if ierr != nil {
+				if errors.Is(ierr, os.ErrNotExist) {
+					return nil
+				}
+				return ierr
+			}
+			appendLocked(&walkMu, &changes, Change{Kind: Added, Info: dirInfo(relSlash, info)})
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			if errors.Is(ierr, os.ErrNotExist) {
+				return nil
+			}
+			return ierr
 		}
 		// Include (whitelist) gate: with an include list, non-matching paths
 		// are out of scope — never indexed, transferred, or deleted.
