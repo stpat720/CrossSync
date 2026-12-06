@@ -62,11 +62,16 @@ var gear = [256]uint64{
 	0x1f2a3b4c, 0x38322110, 0x0831442e, 0x34322110, 0x2ddeeff0, 0x48433221, 0x1617f6a6, 0x56302110,
 }
 
+const (
+	fnvOffset = 14695981039346656037
+	fnvPrime  = 1099511628211
+)
+
 // Chunk is one content-defined piece of a file.
 type Chunk struct {
 	Offset int64  // byte offset in the file
 	Length int32  // bytes in this chunk
-	Hash   uint64 // gear hash of the chunk's bytes (identity for delta matching)
+	Hash   uint64 // FNV-1a over the chunk's bytes: identity for delta matching
 }
 
 // Split streams r and returns the chunk boundaries. target is the average size the
@@ -82,7 +87,15 @@ func Split(r io.Reader, target int32) ([]Chunk, int64, error) {
 	for (int32(1) << bits) < target {
 		bits++
 	}
-	mask := uint64(1)<<uint(bits) - 1
+	// Normalised chunking (FastCDC): below the target the boundary pattern is
+	// harder to hit, above it easier. A single mask gives a size distribution with
+	// a long tail — one 4 MiB MaxSize chunk is 38% of a 16 MiB file, so a small
+	// edit re-sends far more than it changed. This keeps chunks near the target.
+	maskS := uint64(1)<<uint(bits+2) - 1
+	maskL := uint64(1)<<uint(bits-2) - 1
+	if bits <= 2 {
+		maskL = maskS
+	}
 
 	const bufSize = 1 << 20
 	buf := make([]byte, bufSize)
@@ -90,19 +103,32 @@ func Split(r io.Reader, target int32) ([]Chunk, int64, error) {
 		chunks []Chunk
 		off    int64
 		start  int64
-		hash   uint64
+		hash   uint64             // rolling gear hash: decides WHERE a boundary falls
+		idHash uint64 = fnvOffset // FNV-1a over the chunk: identifies WHAT the chunk is
 		n      int64
 	)
 	for {
 		read, err := r.Read(buf)
 		for i := 0; i < read; i++ {
 			hash = (hash << 1) + gear[buf[i]]
+			// The gear hash is a ROLLING window: after 64 bytes it depends only
+			// on the chunk's tail, so using it as the chunk's identity let two
+			// chunks with the same last bytes collide and the matcher reused the
+			// wrong region. Boundaries use the gear hash; identity is a hash of
+			// every byte in the chunk.
+			idHash ^= uint64(buf[i])
+			idHash *= fnvPrime
 			n++
 			sz := n - start
+			mask := maskS
+			if sz >= int64(target) {
+				mask = maskL
+			}
 			if sz >= MinSize && (hash&mask == 0 || sz >= MaxSize) {
-				chunks = append(chunks, Chunk{Offset: start, Length: int32(sz), Hash: hash})
+				chunks = append(chunks, Chunk{Offset: start, Length: int32(sz), Hash: idHash})
 				start = n
 				hash = 0
+				idHash = fnvOffset
 			}
 		}
 		off += int64(read)
@@ -114,7 +140,7 @@ func Split(r io.Reader, target int32) ([]Chunk, int64, error) {
 		}
 	}
 	if start < n {
-		chunks = append(chunks, Chunk{Offset: start, Length: int32(n - start), Hash: hash})
+		chunks = append(chunks, Chunk{Offset: start, Length: int32(n - start), Hash: idHash})
 	}
 	return chunks, n, nil
 }

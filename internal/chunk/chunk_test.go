@@ -39,7 +39,9 @@ func TestChunkSizesAreBounded(t *testing.T) {
 // an edit near the start must not re-chunk the rest of the file. With fixed 1 MiB
 // blocks this assertion fails completely — every boundary after the insertion moves.
 func TestInsertionPerturbsFewChunks(t *testing.T) {
-	base := data(8<<20, 2)
+	// 32 MiB so the ratio is not dominated by one chunk: with ~30 chunks a single
+	// re-chunked chunk is 3%, which is what "content-defined" has to mean.
+	base := data(32<<20, 2)
 	edited := append(append(append([]byte{}, base[:1000]...), data(256, 9)...), base[1000:]...)
 
 	before := SplitBytes(base, 0)
