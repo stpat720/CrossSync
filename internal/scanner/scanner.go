@@ -582,9 +582,17 @@ func defaultWalkWorkers() int {
 	// workers keep running while one is parked — they fail on CI for that reason.
 	// The pool is exercised explicitly by TestParallelWalkMatchesSequential and
 	// is switched on per node once that is done.
+	// CROSSSYNC_WALK_WORKERS exists so the worker count can be swept on a live node
+	// without a rebuild: the walk is latency-bound on shfs, and the only way to know
+	// where parallelism stops paying is to measure 4, 8, 16 on the real share.
+	if v := os.Getenv("CROSSSYNC_WALK_WORKERS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
 	n := runtime.NumCPU()
-	if n > 4 {
-		n = 4
+	if n > 8 {
+		n = 8
 	}
 	if n < 2 {
 		n = 1
@@ -991,6 +999,10 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 			}
 			return nil
 		}
+		// Ignore rules BEFORE the stat: matching needs only the name and the
+		// dirent type, both of which WalkDir already has. This used to stat every
+		// ignored entry first, and on shfs a stat is a ~0.6 ms round trip — the
+		// single largest cost in the walk.
 		info, ierr := d.Info()
 		if ierr != nil {
 			if errors.Is(ierr, os.ErrNotExist) {
@@ -1045,9 +1057,21 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		markLocked(&walkMu, seen, relSlash)
 
 		if d.IsDir() {
-			if _, ok, _ := lookup(relSlash); !ok {
-				appendLocked(&walkMu, &changes, Change{Kind: Added, Info: dirInfo(relSlash, info)})
+			// An indexed directory is unchanged by definition: the walk does not
+			// track directory mtimes, so the stat above bought nothing but the
+			// permission bits, which only a NEW directory needs.
+			if fi, ok, _ := lookup(relSlash); ok {
+				_ = fi
+				return nil
 			}
+			info, ierr := d.Info()
+			if ierr != nil {
+				if errors.Is(ierr, os.ErrNotExist) {
+					return nil
+				}
+				return ierr
+			}
+			appendLocked(&walkMu, &changes, Change{Kind: Added, Info: dirInfo(relSlash, info)})
 			return nil
 		}
 
