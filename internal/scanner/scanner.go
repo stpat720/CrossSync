@@ -738,6 +738,53 @@ func (s *Scanner) walkTrees(roots []string, visit fs.WalkDirFunc) error {
 	return <-errCh
 }
 
+// dirCache answers "what does the index say about this name" a directory at a
+// time. The walk met 1.17M names and asked the index about each one; a range scan
+// per directory replaces ~200 point queries with one, which is the lever left once
+// the walk is already parallel. Misses fall through to a point lookup, so a
+// directory written during the pass still resolves.
+type dirCache struct {
+	mu  sync.Mutex
+	m   map[string]map[string]*index.FileInfo
+	ix  *index.Index
+	max int
+}
+
+func newDirCache(ix *index.Index) *dirCache {
+	return &dirCache{m: map[string]map[string]*index.FileInfo{}, ix: ix, max: 4096}
+}
+
+func (c *dirCache) lookup(name string) (*index.FileInfo, bool) {
+	dir := ""
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		dir = name[:i]
+	}
+	c.mu.Lock()
+	m, ok := c.m[dir]
+	c.mu.Unlock()
+	if !ok {
+		loaded, err := c.ix.ListDir(dir)
+		if err != nil {
+			// Fall back rather than fail the pass: correctness must not depend on
+			// the cache being available.
+			fi, ok2, _ := c.ix.Get(name)
+			return fi, ok2
+		}
+		m = loaded
+		c.mu.Lock()
+		if len(c.m) >= c.max {
+			c.m = map[string]map[string]*index.FileInfo{} // bounded: drop, reload on demand
+		}
+		c.m[dir] = m
+		c.mu.Unlock()
+	}
+	fi, ok := m[name]
+	if !ok {
+		fi, ok, _ = c.ix.Get(name)
+	}
+	return fi, ok
+}
+
 // Stages is how long the last pass spent in each stage. Published on the folder
 // status so a slow pass can be located without a profiler: `walked 0` for a
 // scope whose root is gone makes the phase label useless, and a 12 s pass for 6
@@ -760,6 +807,7 @@ func (s *Scanner) LastStages() Stages {
 func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sink func([]Change) error, removed map[string]bool) ([]Change, error) {
 	t0 := time.Now()
 	var walkMu sync.Mutex
+	dirs := newDirCache(s.ix)
 	emit := func(p Progress) {
 		if fn == nil {
 			return
@@ -924,14 +972,14 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		markLocked(&walkMu, seen, relSlash)
 
 		if d.IsDir() {
-			if _, ok, _ := s.ix.Get(relSlash); !ok {
+			if _, ok := dirs.lookup(relSlash); !ok {
 				appendLocked(&walkMu, &changes, Change{Kind: Added, Info: dirInfo(relSlash, info)})
 			}
 			return nil
 		}
 
 		if info.Mode()&os.ModeSymlink != 0 {
-			if _, ok, _ := s.ix.Get(relSlash); !ok {
+			if _, ok := dirs.lookup(relSlash); !ok {
 				appendLocked(&walkMu, &changes, Change{Kind: Added, Info: symlinkInfo(relSlash, info)})
 			}
 			return nil
@@ -941,7 +989,7 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 		mt := info.ModTime()
 		mtS, mtNs := mt.Unix(), int32(mt.Nanosecond())
 
-		existing, ok, _ := s.ix.Get(relSlash)
+		existing, ok := dirs.lookup(relSlash)
 		kind := Added
 		prevKey := ""
 		if ok {

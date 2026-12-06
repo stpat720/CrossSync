@@ -854,6 +854,49 @@ func (ix *Index) ListPrefix(prefix string, fn func(*FileInfo) error) error {
 	return rows.Err()
 }
 
+// ListDir returns the LIVE entries directly inside dir, keyed by name, in one
+// query. The walk looks up every entry it meets (1.17M point queries on the live
+// folder); a directory's contents arrive in a single range scan instead, which is
+// what turns the walk's cost from per-entry to per-directory.
+func (ix *Index) ListDir(dir string) (map[string]*FileInfo, error) {
+	prefix := ""
+	if dir != "" {
+		prefix = dir + "/"
+	}
+	q := `SELECT name,size,modified_s,modified_ns,mode,type,deleted,invalid,version,sequence,block_size,blocks FROM files WHERE deleted=0`
+	args := []any{}
+	if prefix != "" {
+		// "dir/" -> "dir0": every name under the prefix sorts in [prefix, upper).
+		upper := prefix[:len(prefix)-1] + string(prefix[len(prefix)-1]+1)
+		q += ` AND name >= ? AND name < ?`
+		args = append(args, prefix, upper)
+	}
+	rows, err := ix.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]*FileInfo{}
+	for rows.Next() {
+		fi := &FileInfo{}
+		if err := scanRow(rows, fi); err != nil {
+			return nil, err
+		}
+		rest := fi.Name
+		if prefix != "" {
+			if !strings.HasPrefix(fi.Name, prefix) {
+				continue
+			}
+			rest = fi.Name[len(prefix):]
+		}
+		if strings.IndexByte(rest, '/') >= 0 {
+			continue // a deeper descendant: a different directory's row
+		}
+		out[fi.Name] = fi
+	}
+	return out, rows.Err()
+}
+
 // ListAll iterates over every entry in the index, including tombstones
 // (deleted entries). Used for full index exchange and propagation of
 // deletions.
