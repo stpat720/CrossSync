@@ -12,6 +12,12 @@ import (
 // that re-prepared on every call spent ~0.7 ms per entry (900 s per pass) while
 // the filesystem walk of the same tree takes 36 s.
 func TestGetIsPrepared(t *testing.T) {
+	if raceEnabled {
+		// Under -race every Get carries instrumentation: ~240 µs here against
+		// ~2 µs plain. The guard is about statement preparation, not wall clock,
+		// so it runs in the normal job and skips under the detector.
+		t.Skip("timing threshold is not meaningful under -race")
+	}
 	ix, err := Open(filepath.Join(t.TempDir(), "data.db"), "f")
 	if err != nil {
 		t.Fatal(err)
