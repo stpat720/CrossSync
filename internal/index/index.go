@@ -854,6 +854,39 @@ func (ix *Index) ListPrefix(prefix string, fn func(*FileInfo) error) error {
 	return rows.Err()
 }
 
+// ChildrenSnapshot returns every LIVE name in the index grouped by its parent
+// directory: map["3D/Vray"] = {"3D/Vray/a.max", "3D/Vray/b.max", ...}.
+//
+// This is what lets the walk stop statting entries it does not need. A readdir
+// answers "what is in this directory" for one round trip (~26,500 entries/s through
+// shfs, measured) while a stat per entry costs 3.6x that, and the scanner's own
+// per-entry index lookup cost another 4x on top. With the whole name set in memory,
+// a directory whose child names all match the index needs no stats at all, and a
+// directory that changed stats only the names that differ.
+//
+// Cost: one sequential scan of the name column. It is the price of the pass, not a
+// price per entry — measured on the live 1.17M-row index in the benchmark test.
+func (ix *Index) ChildrenSnapshot() (map[string][]string, error) {
+	rows, err := ix.db.Query(`SELECT name FROM files WHERE deleted=0`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string][]string, 131072)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		dir := ""
+		if i := strings.LastIndexByte(name, '/'); i >= 0 {
+			dir = name[:i]
+		}
+		out[dir] = append(out[dir], name)
+	}
+	return out, rows.Err()
+}
+
 // ListDir returns the LIVE entries directly inside dir, keyed by name, in one
 // query. The walk looks up every entry it meets (1.17M point queries on the live
 // folder); a directory's contents arrive in a single range scan instead, which is
