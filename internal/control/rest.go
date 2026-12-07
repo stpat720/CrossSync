@@ -2,8 +2,8 @@ package control
 
 import (
 	"crypto/subtle"
-	"errors"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -25,6 +25,10 @@ func (s *Service) Handler() http.Handler {
 	// wedged daemon names the lock it is waiting on instead of needing SIGQUIT
 	// (which kills the process and takes a resumable scan with it).
 	mux.HandleFunc("GET /api/debug/goroutines", s.handleGoroutines)
+	// CPU profile of the live daemon. The walk is CPU-bound (94% of a core measured
+	// on Tower while `find` did the same tree at 29k entries/s), so the next question
+	// is not the filesystem but which function in this process is burning it.
+	mux.HandleFunc("GET /api/debug/profile", s.handleProfile)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	mux.HandleFunc("GET /api/backup", s.handleBackup)
 	mux.HandleFunc("GET /api/folders", s.handleFolders)
