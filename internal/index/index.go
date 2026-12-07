@@ -854,6 +854,32 @@ func (ix *Index) ListPrefix(prefix string, fn func(*FileInfo) error) error {
 	return rows.Err()
 }
 
+// RowsSnapshot returns every LIVE entry keyed by name: one sequential scan, then
+// map lookups for the rest of the pass.
+//
+// The walk asks the index about every entry it meets. As a query per entry that is
+// 1.17M SQLite round trips, and it is why the scanner manages 1,782 entries/s while
+// `find` — doing the same lstat per entry, no index — manages 7,367 on the same
+// share. The snapshot turns those queries into map hits and keeps the per-entry stat,
+// so accuracy does not change: a file whose contents were rewritten is still caught
+// by its mtime, because it is still statted.
+func (ix *Index) RowsSnapshot() (map[string]*FileInfo, error) {
+	rows, err := ix.db.Query(`SELECT name,size,modified_s,modified_ns,mode,type,deleted,invalid,version,sequence,block_size,blocks FROM files WHERE deleted=0`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]*FileInfo, 1<<20)
+	for rows.Next() {
+		fi := &FileInfo{}
+		if err := scanRow(rows, fi); err != nil {
+			return nil, err
+		}
+		out[fi.Name] = fi
+	}
+	return out, rows.Err()
+}
+
 // ChildrenSnapshot returns every LIVE name in the index grouped by its parent
 // directory: map["3D/Vray"] = {"3D/Vray/a.max", "3D/Vray/b.max", ...}.
 //

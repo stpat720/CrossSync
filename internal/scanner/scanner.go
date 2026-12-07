@@ -113,6 +113,10 @@ type Scanner struct {
 	// it is measured: the last attempt at cutting per-entry index cost made the
 	// live walk twice as slow.
 	prefetchLookups bool
+	// snapshotLookups answers index questions from one row snapshot taken at the
+	// start of a full walk, instead of a query per entry. The per-entry stat stays,
+	// so a rewritten file is still detected by its mtime.
+	snapshotLookups bool
 	ignore          *ignore.Matcher
 	include         *ignore.Matcher // include (whitelist) gate; nil = everything in scope
 	// workers is the hash reader pool: how many files are read and hashed at
@@ -339,6 +343,7 @@ func New(root string, ix *index.Index, ig *ignore.Matcher) *Scanner {
 		root: root, ix: ix, ignore: ig, workers: runtime.NumCPU(),
 		walkWorkers:     defaultWalkWorkers(),
 		prefetchLookups: true,
+		snapshotLookups: true,
 		settleScans:     2, settleSeconds: 10, deletionScans: 2,
 		crossScopePair: true,
 		nowFn:          func() int64 { return time.Now().Unix() },
@@ -599,6 +604,9 @@ func defaultWalkWorkers() int {
 	}
 	return n
 }
+
+// SetSnapshotLookups selects the one-scan row snapshot for full walks.
+func (s *Scanner) SetSnapshotLookups(on bool) { s.snapshotLookups = on }
 
 // SetPrefetchLookups selects batched per-directory index lookups.
 func (s *Scanner) SetPrefetchLookups(on bool) { s.prefetchLookups = on }
@@ -885,7 +893,20 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 	t0 := time.Now()
 	var walkMu sync.Mutex
 	lookup := func(name string) (*index.FileInfo, bool, error) { return s.ix.Get(name) }
-	if s.prefetchLookups {
+	if s.snapshotLookups && len(scope) == 0 {
+		// A full walk is one pass over the whole index, so the snapshot is paid for
+		// once and every lookup after it is a map hit. A scoped pass touches a few
+		// paths and builds nothing.
+		if snap, serr := s.ix.RowsSnapshot(); serr == nil {
+			lookup = func(name string) (*index.FileInfo, bool, error) {
+				if fi, ok := snap[name]; ok {
+					return fi, true, nil
+				}
+				return s.ix.Get(name) // created since the snapshot
+			}
+		}
+	}
+	if s.prefetchLookups && !(s.snapshotLookups && len(scope) == 0) {
 		pf := newPrefetcher(s.root, s.ix)
 		lookup = pf.lookup
 	}
