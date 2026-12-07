@@ -582,27 +582,16 @@ func markLocked[K comparable](mu *sync.Mutex, m map[K]bool, k K) {
 // Four is deliberate: the win is overlapping FUSE round trips, and past a
 // handful of readers on one shfs disk the extra goroutines only add queue depth.
 func defaultWalkWorkers() int {
-	// STAGED ROLLOUT: 1 until the concurrency tests that park a walk mid-pass
-	// (internal/node concurrent_scan_test.go) are adapted to a walk whose other
-	// workers keep running while one is parked — they fail on CI for that reason.
-	// The pool is exercised explicitly by TestParallelWalkMatchesSequential and
-	// is switched on per node once that is done.
-	// CROSSSYNC_WALK_WORKERS exists so the worker count can be swept on a live node
-	// without a rebuild: the walk is latency-bound on shfs, and the only way to know
-	// where parallelism stops paying is to measure 4, 8, 16 on the real share.
+	// ONE worker, measured. `find` walks this share single-threaded at 7,367
+	// entries/s; the scanner with 4 workers manages ~1,700 and with 8 it manages
+	// LESS (1,618). Concurrency is not neutral here — it makes shfs slower — so the
+	// pool stays available (SetWalkWorkers, CROSSSYNC_WALK_WORKERS) but is off.
 	if v := os.Getenv("CROSSSYNC_WALK_WORKERS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return n
 		}
 	}
-	n := runtime.NumCPU()
-	if n > 8 {
-		n = 8
-	}
-	if n < 2 {
-		n = 1
-	}
-	return n
+	return 1
 }
 
 // SetSnapshotLookups selects the one-scan row snapshot for full walks.
