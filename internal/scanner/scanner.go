@@ -906,7 +906,7 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 			}
 		}
 	}
-	if s.prefetchLookups && !(s.snapshotLookups && len(scope) == 0) {
+	if s.prefetchLookups && (!s.snapshotLookups || len(scope) > 0) {
 		pf := newPrefetcher(s.root, s.ix)
 		lookup = pf.lookup
 	}
