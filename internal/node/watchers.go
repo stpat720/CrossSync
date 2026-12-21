@@ -80,11 +80,27 @@ func (n *Node) StartFolderWatchers() {
 		ids = append(ids, id)
 	}
 	n.foldersMu.RUnlock()
+	// A paused folder is not scanned, synced or path-processed, so a watcher on it
+	// only walks its whole tree to install watches nobody reads: on Assets that is
+	// 108,446 directories and it delayed another folder's startup pass by minutes
+	// once watchers started running before the first pass. Resuming installs it.
+	//
+	// Unpaused folders start concurrently: the install walks each tree, and
+	// serialising them made a big folder delay every smaller one behind it.
+	var wg std.WaitGroup
 	for _, id := range ids {
-		if err := n.StartFolderWatcher(id); err != nil {
-			n.Logf("watcher: %s: %v", id, err)
+		if n.Paused(id) {
+			continue
 		}
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			if err := n.StartFolderWatcher(id); err != nil {
+				n.Logf("watcher: %s: %v", id, err)
+			}
+		}(id)
 	}
+	wg.Wait()
 }
 
 // folderWatcherStart is a test seam. It stands in for StartFolderWatcher so a
