@@ -428,6 +428,9 @@ func (s *Scanner) SetDeletionScans(n int) {
 // index.
 func (s *Scanner) SetGateBypass(b bool) { s.bypassGate = b }
 
+// SettleSeconds is the quiet window the stability gate waits for.
+func (s *Scanner) SettleSeconds() int { return s.settleSeconds }
+
 // LastInFlight returns the files the most recent scans held back because they
 // were still being written. A full walk and a scoped pass of the same folder may
 // overlap, so this is the UNION of their sets (a path appears once); each pass

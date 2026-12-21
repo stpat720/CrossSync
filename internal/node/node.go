@@ -2787,13 +2787,62 @@ func (n *Node) scanFolderForced(f *Folder) (int, error) {
 
 // scanFolderScoped is scanFolder with an optional scope (nil = whole folder).
 func (n *Node) scanFolderScoped(f *Folder, scope []string) (int, error) {
-	return n.scanPass(f, scope, false)
+	applied, err := n.scanPass(f, scope, false)
+	if err == nil {
+		n.scheduleSettleFollowUp(f, scope)
+	}
+	return applied, err
+}
+
+// settleFollowUps bounds how many times one scoped pass may re-schedule itself
+// while files are still settling (a writer that never finishes must not spin).
+var settleFollowUps std.Map // folder id -> *atomic.Int32
+
+// scheduleSettleFollowUp re-runs a scoped pass for files the stability gate held
+// back. Without it a file the watcher saw is detected in the same second but only
+// promoted on the NEXT event or the next full walk (measured: inflight stuck at 6
+// for minutes, index unchanged), which is what made the watcher feel unreliable.
+func (n *Node) scheduleSettleFollowUp(f *Folder, scope []string) {
+	held := f.Scanner.LastInFlight()
+	if len(held) == 0 {
+		settleFollowUps.Delete(f.Cfg.ID)
+		return
+	}
+	var names []string
+	for _, h := range held {
+		for _, root := range scope {
+			if h.Name == root || strings.HasPrefix(h.Name, root+"/") {
+				names = append(names, h.Name)
+				break
+			}
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	v, _ := settleFollowUps.LoadOrStore(f.Cfg.ID, new(atomic.Int32))
+	c := v.(*atomic.Int32)
+	if c.Load() >= 6 { // ~6 settle windows: a file still changing is the walk's business
+		return
+	}
+	c.Add(1)
+	wait := time.Duration(f.Scanner.SettleSeconds()+1) * time.Second
+	time.AfterFunc(wait, func() {
+		if f.Paused() {
+			return
+		}
+		_, _ = n.ScanFolderPaths(f.Cfg.ID, names)
+	})
 }
 
 // scanFolderScopedRemovals is scanFolderScoped for a watcher batch that carried
 // deletions (see watcher.Change).
 func (n *Node) scanFolderScopedRemovals(f *Folder, scope []string, removed map[string]bool) (int, error) {
-	return n.scanPassRemovals(f, scope, false, removed)
+	applied, err := n.scanPassRemovals(f, scope, false, removed)
+	if err == nil {
+		n.scheduleSettleFollowUp(f, scope)
+	}
+	return applied, err
 }
 
 // scanPass runs ONE scan pass: a full walk (scope nil) or a path-scoped pass.
