@@ -343,7 +343,11 @@ func New(root string, ix *index.Index, ig *ignore.Matcher) *Scanner {
 		root: root, ix: ix, ignore: ig, workers: runtime.NumCPU(),
 		walkWorkers:     defaultWalkWorkers(),
 		prefetchLookups: true,
-		snapshotLookups: true,
+		// OFF: the row snapshot holds every index row in memory for the pass, and on
+		// the live folder (1.17M rows) the daemon's RSS reached 22.8 GB of 31.9 GB with
+		// no container limit. It also measured as no gain (1,782 -> 1,853 entries/s).
+		// Not worth a byte of RSS until the walk is profiled and the real cost fixed.
+		snapshotLookups: false,
 		settleScans:     2, settleSeconds: 10, deletionScans: 2,
 		crossScopePair: true,
 		nowFn:          func() int64 { return time.Now().Unix() },
