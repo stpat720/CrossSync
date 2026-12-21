@@ -81,14 +81,6 @@ func (n *Node) StartFolderWatchers() {
 	}
 	n.foldersMu.RUnlock()
 	for _, id := range ids {
-		// A paused folder is not scanned, not synced and its paths are not
-		// processed — a watcher on it only walks the whole tree to install
-		// watches nobody reads. On Assets that walk is ~108k directories and,
-		// with watchers installed before the first pass, it delayed TestSync's
-		// startup pass by five minutes. Resuming installs the watcher then.
-		if n.Paused(id) {
-			continue
-		}
 		if err := n.StartFolderWatcher(id); err != nil {
 			n.Logf("watcher: %s: %v", id, err)
 		}
