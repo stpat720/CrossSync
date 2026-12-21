@@ -300,14 +300,14 @@ func cmdServe(args []string) error {
 	// folder is marked, it is not advertised to peers (a partial index must never
 	// be published) and /api/status reports startup_scanning.
 	n.SetStartupScanning(true)
+	// Watchers FIRST, before the first pass: installing watches walks the tree
+	// (108k dirs on Assets took ~2 min), and anything written during that walk is
+	// reported by nobody. Measured on TestSync: a file written 100 s into the
+	// restart was never indexed because the watcher was still installing and the
+	// first pass had already gone past its directory. With this order, changes
+	// during watch installation are caught by the first pass that follows, and
+	// changes during that pass are caught by the watches.
 	walkDone := make(chan time.Duration, 1)
-	go func() {
-		start := time.Now()
-		if err := n.ScanAllFirstPass(); err != nil {
-			n.Logf("startup scan: %v", err)
-		}
-		walkDone <- time.Since(start)
-	}()
 
 	// Change-driven sync: a change that just became syncable should not wait for
 	// the next interval tick. Coalesced, because a burst of writes needs one
@@ -331,6 +331,13 @@ func cmdServe(args []string) error {
 	// rather than one per file.
 	n.SetWatcherKick(kick.Kick)
 	n.StartFolderWatchers()
+	go func() {
+		start := time.Now()
+		if err := n.ScanAllFirstPass(); err != nil {
+			n.Logf("startup scan: %v", err)
+		}
+		walkDone <- time.Since(start)
+	}()
 
 	// Cached pending counters for the control plane (files/bytes still to pull
 	// and to push). Refreshed here instead of on every /api/status request,
