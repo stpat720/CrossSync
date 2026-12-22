@@ -6,12 +6,14 @@
 package watcher
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -39,6 +41,13 @@ type Watcher struct {
 	timer   *time.Timer
 	watches int
 
+	// missed counts events this watcher lost: an fsnotify overflow counts as
+	// one, a batch dropped because the consumer was too busy counts its
+	// paths. lost is a coalesced (buffered 1) wake-up for the consumer: the
+	// paths are gone, so the only safe catch-up is a full pass for the folder.
+	missed atomic.Int64
+	lost   chan struct{}
+
 	stop chan struct{}
 	done chan struct{}
 }
@@ -58,6 +67,7 @@ func New(root string, logf func(format string, args ...any)) (*Watcher, error) {
 		logf:    logf,
 		changes: make(chan []Change, 8),
 		pending: map[string]bool{},
+		lost:    make(chan struct{}, 1),
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}, nil
@@ -140,9 +150,33 @@ func (w *Watcher) pump() {
 				return
 			}
 			w.logf("watcher: %v", err)
+			// An fsnotify queue/buffer overflow means the kernel dropped
+			// events for this watch: which paths changed is unknown. Count it
+			// and wake the consumer, whose only safe catch-up is a full pass.
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				w.missed.Add(1)
+				w.signalLost()
+			}
 		case <-w.stop:
 			return
 		}
+	}
+}
+
+// Lost signals (coalesced, buffered 1) that this watcher lost events: an
+// fsnotify overflow, or a batch dropped because the consumer's channel was
+// full. The consumer must treat it as "unknown paths changed, run a full
+// pass for the folder".
+func (w *Watcher) Lost() <-chan struct{} { return w.lost }
+
+// Missed returns how many events this watcher has lost since it started:
+// an fsnotify overflow counts 1, a dropped batch its path count.
+func (w *Watcher) Missed() int64 { return w.missed.Load() }
+
+func (w *Watcher) signalLost() {
+	select {
+	case w.lost <- struct{}{}:
+	default:
 	}
 }
 
@@ -201,9 +235,12 @@ func (w *Watcher) flush() {
 	select {
 	case w.changes <- batch:
 	default:
-		// Consumer busy; drop rather than grow unbounded. The periodic
-		// rescan is the safety net that covers dropped batches.
-		w.logf("watcher: dropped change batch (consumer busy)")
+		// Consumer busy; drop rather than grow unbounded. Counted, and the
+		// consumer is woken for a full catch-up pass: the periodic walk is
+		// now a daily backstop, so a drop cannot wait for it.
+		w.missed.Add(int64(len(batch)))
+		w.signalLost()
+		w.logf("watcher: dropped change batch (%d path(s); consumer busy)", len(batch))
 	}
 }
 

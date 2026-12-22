@@ -188,10 +188,46 @@ func (n *Node) consumeWatcherChanges(id string, fw *folderWatch) {
 		select {
 		case batch := <-fw.w.Changes():
 			q.Add(batch)
+		case <-fw.w.Lost():
+			// The watcher dropped events (an fsnotify overflow, or a batch
+			// whose channel was full): which paths changed is unknown, so the
+			// only safe catch-up is a full pass for the folder. Off this
+			// goroutine so the drain keeps running (a blocked consumer is how
+			// batches get dropped in the first place).
+			go n.watcherLostCatchUp(id, fw.w)
 		case <-fw.stop:
 			return
 		}
 	}
+}
+
+// watcherLostCatchUp runs the full pass a lost watch event requires. A pass
+// already in flight covers the whole tree anyway — ErrScanBusy is the answer
+// "the running walk will observe it" — and a paused folder queues the request
+// for its resume (RequestRescan's own handling).
+func (n *Node) watcherLostCatchUp(id string, w *watcher.Watcher) {
+	missed := int64(0)
+	if w != nil {
+		missed = w.Missed()
+	}
+	n.Logf("watcher: %s: %d event(s) lost — running a catch-up pass", id, missed)
+	if _, _, err := n.RequestRescan(id, false); err != nil && !errors.Is(err, ErrScanBusy) {
+		n.Logf("watcher: %s: catch-up pass after a lost event: %v", id, err)
+	}
+}
+
+// WatcherMissed returns how many watch events the folder's watcher has lost
+// since it started (fsnotify overflow counts 1, a dropped batch its path
+// count); 0 when the folder has no watcher. Pure in-memory, safe on the poll
+// path.
+func (n *Node) WatcherMissed(id string) int64 {
+	n.watchMu.Lock()
+	fw := n.watchers[id]
+	n.watchMu.Unlock()
+	if fw == nil || fw.w == nil {
+		return 0
+	}
+	return fw.w.Missed()
 }
 
 // StopFolderWatcher closes one folder's watcher, if it has one. Safe to call for

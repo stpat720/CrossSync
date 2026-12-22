@@ -128,6 +128,7 @@ func (s *Service) renderMetrics() string {
 		{"crosssync_folder_drift_unknown", "Files on disk with no index entry, from the last drift check.", "gauge"},
 		{"crosssync_folder_conflict_files", "Conflict copies on disk.", "gauge"},
 		{"crosssync_folder_paused", "1 when scanning and syncing are paused for this folder on this device.", "gauge"},
+		{"crosssync_folder_watcher_missed_total", "Watch events the folder's watcher lost since start (fsnotify overflow counts 1, a dropped batch its path count); each loss triggers a full catch-up pass.", "counter"},
 		{"crosssync_folder_last_sync_timestamp_seconds", "Unix time of the last completed sync round for the folder (0 = never).", "gauge"},
 		{"crosssync_folder_bytes_up_total", "Bytes served to peers.", "counter"},
 		{"crosssync_folder_bytes_down_total", "Bytes received from peers.", "counter"},
@@ -189,6 +190,7 @@ func (s *Service) renderMetrics() string {
 			paused = 1
 		}
 		set("crosssync_folder_paused", int64(paused))
+		set("crosssync_folder_watcher_missed_total", s.n.WatcherMissed(f.Cfg.ID))
 		set("crosssync_folder_last_sync_timestamp_seconds", f.Engine.Stats.LastSync.Load()/1e9)
 		set("crosssync_folder_bytes_up_total", f.Engine.Stats.BytesUp.Load())
 		set("crosssync_folder_bytes_down_total", f.Engine.Stats.BytesDown.Load())

@@ -132,11 +132,12 @@ func configFromArgs(args []string) (*config.Config, string) {
 }
 
 // safetyInterval picks the gap before the next FULL walk. Scans are driven by
-// change events; this is the safety net for events the watcher missed (queue
-// overflow, a share that was unmounted and came back, a subtree added while
-// unwatched). The gap is 12x the measured walk so a slow share is never walked
-// back-to-back, bounded by config (scan.full_interval, scan.full_max; defaults
-// 3m and 15m).
+// change events; this is the BACKSTOP for events the watcher never saw (a
+// share that was unmounted and came back, a subtree added while unwatched).
+// Defaults are a daily walk (scan.full_interval / scan.full_max: 24h/24h).
+// Inside those bounds the gap is 12x the measured walk, so an operator who
+// wants the old frequent-walk behaviour sets full_interval small (e.g. "5m"),
+// and a slow share is never walked back-to-back.
 func safetyInterval(walk time.Duration, cfg *config.Config) time.Duration {
 	minGap := cfg.Scan.FullIntervalOrDefault()
 	maxGap := cfg.Scan.FullMaxOrDefault()

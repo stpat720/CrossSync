@@ -215,6 +215,12 @@ type FolderStatus struct {
 	Direction      string `json:"direction"`       // send-receive | send-only | receive-only (effective)
 	Paused         bool   `json:"paused"`          // scanning and syncing stopped for this folder on this device
 	TransferPaused bool   `json:"transfer_paused"` // data movement stopped; scanning continues
+	// WatcherMissed counts watch events this folder's watcher lost since the
+	// daemon started (fsnotify overflow = 1, a dropped batch = its paths).
+	// Each loss triggers one full catch-up pass; a number that only grows
+	// while files change means the watcher is not keeping up and the full walk
+	// is doing real work.
+	WatcherMissed int64 `json:"watcher_missed"`
 	// PullFsync is the EFFECTIVE value of the folder's pull_fsync knob: true
 	// (the default, including when the key is absent) means a pulled file is
 	// fsynced before it is renamed into place, i.e. "committed" survives a power
@@ -536,6 +542,7 @@ func (s *Service) Folders() []FolderStatus {
 		fs.Direction = f.Cfg.SyncDirection()
 		fs.Paused = f.Paused()
 		fs.TransferPaused = f.TransfersPaused() && !f.Paused()
+		fs.WatcherMissed = s.n.WatcherMissed(f.Cfg.ID)
 		// pull_fsync is reported EFFECTIVE (absent key = on), so a UI shows
 		// "durable" for every folder that never set it.
 		fs.PullFsync = f.PullFsyncOn()

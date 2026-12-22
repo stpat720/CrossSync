@@ -371,10 +371,15 @@ func (c *Config) PullInFlightBytesOrDefault() int {
 // pool. The interval adapts to how long the walk takes (a slow share is not
 // walked back-to-back); these are the bounds.
 type ScanTuning struct {
-	// FullInterval is the minimum gap between full walks ("3m" default).
+	// FullInterval is the minimum gap between full walks. The watcher is the
+	// primary detector, so the periodic full walk is a BACKSTOP for events it
+	// never saw (share remounted, subtree added while unwatched) or dropped
+	// (fsnotify overflow — a lost event triggers a catch-up pass at once):
+	// the default is a daily walk ("24h"; it was "3m" while the walk still
+	// was the detector).
 	FullInterval string `yaml:"full_interval,omitempty"`
-	// FullMax is the maximum gap, i.e. how stale the safety net may get
-	// ("15m" default).
+	// FullMax is the maximum gap, i.e. how stale the backstop may get
+	// ("24h" default, was "15m").
 	FullMax string `yaml:"full_max,omitempty"`
 	// HashWorkers is how many files the index hasher reads and hashes at the
 	// same time. 0 means one per CPU (the historical behaviour). Lowering it
@@ -421,7 +426,7 @@ func (s ScanTuning) FullIntervalOrDefault() time.Duration {
 	if d, err := time.ParseDuration(s.FullInterval); err == nil && d > 0 {
 		return d
 	}
-	return 3 * time.Minute
+	return 24 * time.Hour
 }
 
 // FullMaxOrDefault returns the maximum gap between full walks.
@@ -429,7 +434,7 @@ func (s ScanTuning) FullMaxOrDefault() time.Duration {
 	if d, err := time.ParseDuration(s.FullMax); err == nil && d > 0 {
 		return d
 	}
-	return 15 * time.Minute
+	return 24 * time.Hour
 }
 
 // NodeTuning controls how many sync sessions this node runs and when. Both
