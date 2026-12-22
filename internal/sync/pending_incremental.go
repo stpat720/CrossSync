@@ -163,6 +163,24 @@ func (e *Engine) ensurePendingLocked() error {
 // that never starts one while a round is in flight (see RefreshPendingStats),
 // breaks that loop.
 func (e *Engine) rebuildPendingLocked() error {
+	if len(e.peers) == 0 {
+		// No peer has sent a view of this folder (or none is left): with no
+		// view, pullDecision's globalFrom finds nothing to acquire and
+		// uploadWanted is not asked — both lists are empty whatever the index
+		// holds. Skip the whole-index walk (Ix.ListAll: 1.06M rows on Assets,
+		// tens of seconds on the 5 s refresher right after a restart) and
+		// publish the empty answer. The first view (SetPeerIndex /
+		// SetPeerIndexAppend) marks every name pending, which rebuilds it.
+		c := &e.pendingCache
+		c.pulls, c.ups, c.dels = nil, nil, nil
+		c.pullSet, c.upSet, c.delSet = nil, nil, nil
+		c.indexed = 0
+		c.builtAt = time.Now()
+		c.valid = true
+		e.Stats.PendingDeleteCount.Store(0)
+		e.takePendingDirty()
+		return nil
+	}
 	views := e.authoritativeViewsLocked()
 	sendOnly := e.Direction == "send-only"
 	var pulls, ups, dels []string

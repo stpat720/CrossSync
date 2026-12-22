@@ -5,6 +5,49 @@ import (
 	"time"
 )
 
+// TestPendingRebuildSkipsTheIndexWalkWithNoPeerViews: after a restart the
+// pending cache is invalid; with no peer having sent a view of the folder the
+// lists are empty whatever the index holds — the rebuild must not walk the
+// whole index to discover that (Ix.ListAll, 1.06M rows on Assets, tens of
+// seconds on the 5 s refresher: pendingCache.indexed stays 0). The first
+// peer view invalidates the shortcut (SetPeerIndex marks everything pending).
+func TestPendingRebuildSkipsTheIndexWalkWithNoPeerViews(t *testing.T) {
+	n := newNode(t, 1, "f", "conflict-copy", nil)
+	n.writeFile(t, "a.txt", "payload")
+	n.scanAndApply(t)
+	e := n.engine
+
+	e.mu.Lock()
+	e.pendingCache.valid = false
+	e.mu.Unlock()
+	e.Stats.lastPendingRefresh.Store(0)
+	e.RefreshPendingStats()
+
+	e.mu.Lock()
+	valid, indexed := e.pendingCache.valid, e.pendingCache.indexed
+	e.mu.Unlock()
+	if !valid {
+		t.Fatal("pending cache was not rebuilt")
+	}
+	if indexed != 0 {
+		t.Fatalf("pending rebuild walked the index (indexed=%d) with no peer view", indexed)
+	}
+	if got := e.Stats.PendingPullCount.Load(); got != 0 {
+		t.Fatalf("pending download count = %d with no peers, want 0", got)
+	}
+
+	// A view arrives: the lists are rebuilt against it.
+	e.SetPeerIndex(7, nil, false)
+	e.Stats.lastPendingRefresh.Store(0)
+	e.RefreshPendingStats()
+	e.mu.Lock()
+	rebuilt := e.pendingCache.indexed
+	e.mu.Unlock()
+	if rebuilt == 0 {
+		t.Fatalf("pending cache after a peer view: indexed=%d, want the index count (a view must invalidate the empty shortcut)", rebuilt)
+	}
+}
+
 // TestPendingRefreshSkipsWhileRoundInFlight pins the fix for the live wedge: a
 // sync round and the 5 s pending refresher fighting over the engine lock.
 //
