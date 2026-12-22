@@ -144,3 +144,35 @@ func TestServeBlockCacheIsBounded(t *testing.T) {
 		t.Fatalf("cache holds %d handles, cap is %d", got, maxServeHandles)
 	}
 }
+
+// TestServeHandleCacheSweepsIdleHandles: the cache used to close idle handles
+// only when a NEW handle was opened, so on an idle pair the last served files
+// stayed open indefinitely — a deleted one kept its inode alive (Unraid's shfs
+// then shows it as .fuse_hidden in the share) and blocked the array from
+// spinning down. The periodic sweep must close them with NO further file
+// activity.
+func TestServeHandleCacheSweepsIdleHandles(t *testing.T) {
+	root := t.TempDir()
+	n := chunkTestNode(t, 1, "a", root, t.TempDir())
+	countServeOpens(t)
+	oldTTL := serveHandleIdleTTL
+	serveHandleIdleTTL = 40 * time.Millisecond
+	t.Cleanup(func() { serveHandleIdleTTL = oldTTL })
+
+	writePattern(t, root, "served.bin", pattern(11, 4<<10, rand.New(rand.NewSource(11))))
+	if resp := n.serveBlock(blockReq("served.bin", 0, 4<<10)); resp.Code != protocol.RespNoError {
+		t.Fatalf("serve: code %d", resp.Code)
+	}
+	if got := n.serveCache.len(); got != 1 {
+		t.Fatalf("cache holds %d handles after serving, want 1", got)
+	}
+	time.Sleep(3 * serveHandleIdleTTL)
+	// No second open happens here: only the periodic sweep is driven.
+	n.serveCache.sweep()
+	if got := n.serveCache.len(); got != 0 {
+		t.Fatalf("cache still holds %d handle(s) after a sweep past the TTL: an idle pair keeps the last served files open", got)
+	}
+	if err := os.Remove(filepath.Join(root, "served.bin")); err != nil {
+		t.Fatalf("removing the served file after the sweep: %v", err)
+	}
+}

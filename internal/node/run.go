@@ -306,6 +306,11 @@ func (n *Node) StartPendingRefresher(every time.Duration) {
 			n.RefreshPendingStats()
 			n.RefreshDiskStats()
 			n.RefreshStatusCounts()
+			// Close serve handles idle past their TTL: the cache only swept
+			// them when a new handle was opened, so the last served files
+			// stayed open indefinitely on an idle pair (a deleted one held
+			// its inode — .fuse_hidden — and the array could not spin down).
+			n.serveCache.sweep()
 		}
 	}()
 }

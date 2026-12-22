@@ -158,6 +158,19 @@ func (c *serveHandleCache) evictOneLocked() {
 	}
 }
 
+// sweep closes cached handles idle for serveHandleIdleTTL. closeIdleLocked on
+// its own only runs when a NEW handle is opened, so on an idle pair the files
+// served by the last round stayed open for good: a deleted one kept its inode
+// alive (Unraid's shfs then shows it as .fuse_hidden in the share — observed
+// live after a test file was deleted) and the array could not spin down. The
+// node's periodic refresher calls this, so an idle handle is always closed
+// within one TTL of its last use. Pure memory work: no stats, no I/O.
+func (c *serveHandleCache) sweep() {
+	c.mu.Lock()
+	c.closeIdleLocked()
+	c.mu.Unlock()
+}
+
 // forget closes every cached handle whose path no longer resolves, or all of
 // them when all is true (node shutdown).
 func (c *serveHandleCache) forget(all bool) {
