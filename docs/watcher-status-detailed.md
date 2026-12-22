@@ -17,7 +17,7 @@ files with a sync delay they don't notice — a save on one node appears on the 
 | A | An SMB write on node A is reported by `internal/watcher` in the same second | **verified** |
 | B | An SMB write is indexed on node A in ≤ ~15 s without any full walk | **verified** (11–13 s) |
 | C | An SMB delete is indexed (removed) on node A in ≤ ~15 s without a walk | **verified** (removal event + one-pass confirmation, 21 s) |
-| D | An indexed change is offered to the peer and arrives on node B within seconds | **verified** (12.1 s Tower→NAS-02; delete 10.5 s; §6) |
+| D | An indexed change is offered to the peer and arrives on node B within seconds | **verified** — full loop both ways: fresh save 12.7 s, old-mtime file 2.0 s, NAS-02→Tower edit 1.3 s (§3 rung 1234, §6) |
 | E | A full scan is a scheduled backstop (e.g. daily), not a near-continuous loop | not started |
 | F | A full scan's CPU cost is fixed (profiled), not ~440 µs/entry | not started (profiler shipped) |
 | G | Startup has no blind window: writes during restart/first pass are still indexed | partial (ordering fixed; §7) |
@@ -122,6 +122,39 @@ Before it:
 
 Detection was instant, but promotion never happened until the next event or the walk.
 
+### Rung 1234 — full loop, both directions (0.1.247 → 0.1.248)
+
+Method: unique sandbox `testdata/r1234-<ts>/` on TestSync; Tower side via the
+Windows SMB mount (`J:`), NAS-02 side via `POST /api/folders/{id}/testdata`
+(writes on NAS-02's own disk through its daemon — no shell); times from
+`/api/status` + `/api/events`, polled every 0.25–0.5 s; the folder's full-walk
+`started/finished` was compared before and after each step (no walk in any
+window unless noted).
+
+| Op | Origin | Target shows it after | Walk? |
+| --- | --- | --- | --- |
+| new file, old mtime (promoted at once) | Tower SMB | own index 1.9 s · NAS-02 index 2.0 s | no |
+| fresh-mtime SMB save | Tower SMB | own index 11.8 s · NAS-02 21.3 s → **12.7 s** after the kick fix (10.8 s + 1.9 s) | no |
+| edit: new bytes + newer mtime | NAS-02 | Tower index 1.3 s; bytes on Tower disk == expected | no |
+| append edit | Tower SMB | NAS-02 11.1 s (settle window) | no |
+| new file | NAS-02 | Tower 1.3 s | no |
+| file rename | NAS-02 | Tower: new path only, 2.0 s | no |
+| dir + 3 files (dir pre-created) | Tower SMB | Tower ~1 s, NAS-02 0.2 s later | no |
+| dir rename (3 files) | Tower SMB | Tower index 0.9 s, NAS-02 4.5 s | safety walk overlapped the Tower window |
+| dir + 4 files created in one go (0.45 s) | Tower SMB | Tower 1.5 s, NAS-02 8.0 s | no — gap 1 (§7) did not reproduce |
+| delete file inside a dir | NAS-02 | NAS-02 0.4 s, Tower 0.6 s | no |
+| delete dir + file (cleanup) | NAS-02 | NAS-02 0.8 s, Tower 1.4 s (one earlier run: 35 s / 56 s, not reproduced) | no |
+| delete (rung-123 run, 0.1.246) | Tower SMB | NAS-02 4.7–10.5 s | no |
+
+**Found in this loop:** the settle follow-up pass and the deletion-confirmation
+pass discarded their applied count, so they kicked no sync round — a fresh save
+was indexed at 11.8 s but the peer only heard at the next 10 s tick (21.3 s).
+Fixed in `506365a` (0.1.248, `TestSettleFollowUpPassKicksSync`); live after:
+10.8 s + 1.9 s = 12.7 s. Also: `testdata` cleanup (RemoveAll) answers
+"directory not empty" on shfs while a serve handle is open on a file inside that
+directory (the unlinked inode sits there as `.fuse_hidden…`); it succeeds once
+the 60 s idle TTL has closed the handle (testing tool only).
+
 ---
 
 ## 4. Shipped in this phase (all on `main`, CI green)
@@ -137,6 +170,7 @@ Detection was instant, but promotion never happened until the next event or the 
 | `1a8fb19` | 0.1.243 | `cmd/watchprobe` — standalone watcher probe (rung 1) + detailed status doc. |
 | `16ced62` | 0.1.244 | **Owed first pass is not "busy"** — `Node.FirstPassServing` gates `RequestRescan`/`FolderSync`/rescan endpoint; `scanAll(false)` skips only folders actually served; resume reinstalls the watcher (§6). |
 | `247ebe3` | 0.1.246 | **Serve handle idle sweep** — `serveHandleCache.sweep` from the 5 s refresher (idle handle kept a deleted inode / `.fuse_hidden` in the share). |
+| `506365a` | 0.1.248 | **Follow-up passes kick a sync round** — the settle follow-up and the deletion-confirmation pass no longer leave their change for the next 10 s tick (fresh save → peer 21.3 s → 12.7 s). |
 
 Supporting work already deployed (same arc): watcher `Change{Path,Removed}` with
 one-pass delete confirmation (15+ min → 21 s); `Stats()` cache (0.1.200); walk worker
@@ -270,10 +304,10 @@ index writes + apply + contention).
 
 ## 9. Current machine state (end of 2026-12-21)
 
-- **Tower** `192.168.18.36:55556`: 0.1.246, container running, 8 GiB cap
+- **Tower** `192.168.18.36:55556`: 0.1.248, container running, 8 GiB cap
   (`docker update`; host lacks swap limit support). TestSync active 741 files
-  (r123.txt and the r123fix test file removed), Assets paused (1,061,322).
-- **NAS-02** `100.87.122.41:55556`: 0.1.246, TestSync active 741 (was stuck at
+  (all r123x test files removed; no `testdata` dir left), Assets paused (1,061,322).
+- **NAS-02** `100.87.122.41:55556`: 0.1.248, TestSync active 741 (was stuck at
   741 with `startup_scanning=true` before 0.1.244; both nodes now advertise
   TestSync to each other), Assets paused. Never SSH into NAS-02 without explicit
   permission.
@@ -298,10 +332,14 @@ index writes + apply + contention).
 - [x] Removed `r123.txt` and the test file. (Also fixed the serve-handle leak
       that left the deleted file open as `.fuse_hidden…`.)
 
-### Step 2: rung 1234 (full loop)
-- [ ] Write on Tower → NAS-02 → edit on NAS-02 → Tower.
-- [ ] Record times for new file, modified, delete, rename, dir with several files.
-- [ ] Acceptance: seconds; nothing missed without a walk.
+### Step 2 — rung 1234 (full loop): DONE (0.1.247–0.1.248 — table in §3)
+- [x] Write on Tower → NAS-02 → edit on NAS-02 → Tower.
+- [x] Record times for new file, modified, delete, rename, dir with several
+      files (all in seconds; no walk was the detector; gaps called out).
+- [x] Acceptance: seconds; nothing missed without a walk. (One directory-delete
+      outlier — 35 s/56 s — did not reproduce: clean re-run 0.8 s/1.4 s.)
+- [x] Fixed the gap found here: follow-up passes now kick a sync round
+      (`506365a`, 0.1.248).
 
 ### Step 3: startup-window gaps
 - [ ] Write during `docker restart`: indexed without a second event.
