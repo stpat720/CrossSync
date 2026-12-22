@@ -558,6 +558,14 @@ Not fixed yet — design work for the next phase.
       for the path (`Engine.PeerTombstoned`); mere absence still keeps it
       open. Test `TestUnsyncedEventAutoResolvesWhenThePeerTombstonesThePath`
       (fails pre-fix: 1 open, want 0).
+- [x] Blocks packed: `index.FileInfo.Blocks` is now ONE `[]byte` (32-byte
+      SHA-256 hashes back to back) instead of `[][]byte` — the per-block
+      24-byte slice header was ~1.4 GB of the view. Measured per-entry view
+      cost (60 blocks, 2-entry vector): **3,899 → 2,490 B**, i.e. live view
+      ~4.1 → ~2.6 GB for 1.06M entries. `NumBlocks()/Block(i)/SetBlocks/
+      BlockHashes` are the accessors; the wire format (`protocol.FileMessage`)
+      and the on-disk `blocks` column (already flattened) are unchanged.
+      (0.1.275)
 - [x] `JoinIdentical` no longer materialises the whole index: it used to append
       every live entry to a `candidates` slice before comparing (1.06M
       FileInfos with block hashes — another peer-view-sized heap). With the

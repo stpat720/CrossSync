@@ -20,7 +20,7 @@ func TestBlockDonorScanSkipsTinyPulls(t *testing.T) {
 	p := &Pull{
 		engine:  e,
 		name:    ".sync/ID",
-		info:    &index.FileInfo{Name: ".sync/ID", Type: index.TypeFile, Size: 40, Blocks: [][]byte{{1, 2, 3}}},
+		info:    &index.FileInfo{Name: ".sync/ID", Type: index.TypeFile, Size: 40, Blocks: make([]byte, index.BlockHashSize)},
 		written: []bool{false},
 	}
 	blocks, bytes, err := e.FillBlocksFromLocal(p)

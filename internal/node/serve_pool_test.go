@@ -102,8 +102,8 @@ func TestServeUntilPoolKeepsRequestsDistinct(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("indexed entry missing: ok=%v err=%v", ok, err)
 	}
-	if len(fi.Blocks) < serveWorkers {
-		t.Fatalf("only %d blocks; the pool was never exercised", len(fi.Blocks))
+	if fi.NumBlocks() < serveWorkers {
+		t.Fatalf("only %d blocks; the pool was never exercised", fi.NumBlocks())
 	}
 	_ = protocol.RespNoError
 }

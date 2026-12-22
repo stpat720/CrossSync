@@ -45,18 +45,61 @@ type FileInfo struct {
 	Version    version.Vector // version vector
 	Sequence   int64          // local monotonic sequence
 	BlockSize  int32          // block size used for Blocks (0 if none)
-	Blocks     [][]byte       // per-block SHA-256 hashes
+	Blocks     []byte         // per-block SHA-256 hashes, 32 bytes each, packed: block i is Block(i)
+}
+
+// BlockHashSize is the size of one block hash in FileInfo.Blocks (SHA-256).
+const BlockHashSize = 32
+
+// blocksCol is the value written to the NOT NULL blocks column: a nil slice
+// is stored as empty.
+func blocksCol(b []byte) []byte {
+	if b == nil {
+		return []byte{}
+	}
+	return b
+}
+
+// NumBlocks is the number of block hashes in fi.Blocks.
+func (fi *FileInfo) NumBlocks() int { return len(fi.Blocks) / BlockHashSize }
+
+// Block returns the hash of block i (a slice of fi.Blocks, not a copy).
+func (fi *FileInfo) Block(i int) []byte {
+	return fi.Blocks[i*BlockHashSize : (i+1)*BlockHashSize]
+}
+
+// SetBlocks stores hashes as one packed buffer.
+func (fi *FileInfo) SetBlocks(hashes [][]byte) { fi.Blocks = hash.Flatten(hashes) }
+
+// BlockHashes returns the hashes as [][]byte views into fi.Blocks (no copies).
+func (fi *FileInfo) BlockHashes() [][]byte {
+	n := fi.NumBlocks()
+	if n == 0 {
+		return nil
+	}
+	out := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		out[i] = fi.Block(i)
+	}
+	return out
 }
 
 // Clone returns a deep copy of the FileInfo.
+//
+// Blocks are ONE packed []byte (32 bytes per SHA-256 hash) instead of a
+// [][]byte: the old shape cost a 24-byte slice header per block on top of the
+// 32-byte hash. The in-memory peer view holds ~60 blocks per entry on the
+// Assets share (8 TB / 1.06M files -> 7.6 MB per file -> 128 KiB blocks), so
+// the headers alone were ~1.4 GB of the view's ~4.3 GB live heap — the heap
+// profile of 2026-12-22 showed index.(*FileInfo).Clone at 88.9% of in-use
+// space and the 8 GiB container OOM-killed on the first exchange.
 func (fi *FileInfo) Clone() *FileInfo {
 	out := *fi
 	out.Version = fi.Version.Clone()
-	out.Blocks = make([][]byte, len(fi.Blocks))
-	for i, b := range fi.Blocks {
-		blk := make([]byte, len(b))
-		copy(blk, b)
-		out.Blocks[i] = blk
+	if len(fi.Blocks) > 0 {
+		out.Blocks = append([]byte(nil), fi.Blocks...)
+	} else {
+		out.Blocks = nil
 	}
 	return &out
 }
@@ -567,7 +610,7 @@ func (ix *Index) Put(fi *FileInfo) error {
 	_, err = st.Exec(
 		fi.Name, fi.Size, fi.ModifiedS, fi.ModifiedNs, fi.Mode,
 		int(fi.Type), boolInt(fi.Deleted), boolInt(fi.Invalid),
-		string(ver), fi.Sequence, fi.BlockSize, hash.Flatten(fi.Blocks))
+		string(ver), fi.Sequence, fi.BlockSize, blocksCol(fi.Blocks))
 	if err != nil {
 		return err
 	}
@@ -618,7 +661,7 @@ func (ix *Index) PutBatch(files []*FileInfo) error {
 		}
 		if _, err := stmt.Exec(fi.Name, fi.Size, fi.ModifiedS, fi.ModifiedNs, fi.Mode,
 			int(fi.Type), boolInt(fi.Deleted), boolInt(fi.Invalid),
-			string(ver), fi.Sequence, fi.BlockSize, hash.Flatten(fi.Blocks)); err != nil {
+			string(ver), fi.Sequence, fi.BlockSize, blocksCol(fi.Blocks)); err != nil {
 			return err
 		}
 	}
@@ -675,7 +718,7 @@ func (ix *Index) SeedBulk(files []*FileInfo) error {
 		}
 		if _, err := stmt.Exec(fi.Name, fi.Size, fi.ModifiedS, fi.ModifiedNs, fi.Mode,
 			int(fi.Type), boolInt(fi.Deleted), boolInt(fi.Invalid),
-			string(ver), fi.Sequence, fi.BlockSize, hash.Flatten(fi.Blocks)); err != nil {
+			string(ver), fi.Sequence, fi.BlockSize, blocksCol(fi.Blocks)); err != nil {
 			return err
 		}
 	}
@@ -713,7 +756,9 @@ func (ix *Index) Get(name string) (*FileInfo, bool, error) {
 	if err := json.Unmarshal([]byte(ver), &fi.Version); err != nil {
 		return nil, false, err
 	}
-	fi.Blocks = hash.Unflatten(blocks)
+	if blocks != nil {
+		fi.Blocks = append([]byte(nil), blocks...)
+	}
 	return fi, true, nil
 }
 
@@ -1077,7 +1122,9 @@ func scanRow(row rowScanner, fi *FileInfo) error {
 	if err := json.Unmarshal([]byte(ver), &fi.Version); err != nil {
 		return err
 	}
-	fi.Blocks = hash.Unflatten(blocks)
+	if blocks != nil {
+		fi.Blocks = append([]byte(nil), blocks...)
+	}
 	return nil
 }
 

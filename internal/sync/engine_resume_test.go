@@ -33,7 +33,7 @@ func TestPullResumesAfterAbort(t *testing.T) {
 	}
 	defer func() { _ = srcc.Close() }()
 
-	blockCount := len(fi.Blocks)
+	blockCount := fi.NumBlocks()
 	if blockCount < 2 {
 		t.Fatalf("expected a multi-block file, got %d blocks", blockCount)
 	}
@@ -157,8 +157,8 @@ func TestPullResumeReverifiesAgainstNewVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pull2.NeedBlocks()) != len(fi2.Blocks) {
-		t.Fatalf("resume against new version should re-fetch all %d blocks, need=%d", len(fi2.Blocks), len(pull2.NeedBlocks()))
+	if len(pull2.NeedBlocks()) != fi2.NumBlocks() {
+		t.Fatalf("resume against new version should re-fetch all %d blocks, need=%d", fi2.NumBlocks(), len(pull2.NeedBlocks()))
 	}
 	for _, need := range pull2.NeedBlocks() {
 		buf := make([]byte, need.Size)

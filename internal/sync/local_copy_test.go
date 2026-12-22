@@ -148,8 +148,8 @@ func TestPullFallsBackWhenLocalCopyDrifted(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Abort()
-	if needs := p.NeedBlocks(); len(needs) != len(p.info.Blocks) {
-		t.Fatalf("needs = %d block(s), want all %d fetched from the peer", len(needs), len(p.info.Blocks))
+	if needs := p.NeedBlocks(); len(needs) != p.info.NumBlocks() {
+		t.Fatalf("needs = %d block(s), want all %d fetched from the peer", len(needs), p.info.NumBlocks())
 	}
 	if got := n.engine.Stats.BytesLocalCopy.Load(); got != 0 {
 		t.Fatalf("BytesLocalCopy = %d, want 0: a drifted donor must not be reused", got)
@@ -195,7 +195,7 @@ func TestPullFallsBackWhenContentDiffers(t *testing.T) {
 	}
 	target := &index.FileInfo{
 		Name: "dst/a.bin", Type: index.TypeFile,
-		Size: int64(len(body)), BlockSize: int32(bs), Blocks: blocks,
+		Size: int64(len(body)), BlockSize: int32(bs), Blocks: hash.Flatten(blocks),
 		ModifiedS: 1900000000, Version: version.New().Bump(1).Bump(2).Bump(2),
 	}
 	n.engine.SetPeerIndex(2, []*index.FileInfo{target}, false)
@@ -208,8 +208,8 @@ func TestPullFallsBackWhenContentDiffers(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Abort()
-	if needs := p.NeedBlocks(); len(needs) != len(target.Blocks) {
-		t.Fatalf("needs = %d block(s), want all %d from the peer", len(needs), len(target.Blocks))
+	if needs := p.NeedBlocks(); len(needs) != target.NumBlocks() {
+		t.Fatalf("needs = %d block(s), want all %d from the peer", len(needs), target.NumBlocks())
 	}
 	if got := n.engine.Stats.BytesLocalCopy.Load(); got != 0 {
 		t.Fatalf("BytesLocalCopy = %d, want 0", got)
@@ -228,7 +228,7 @@ func TestPullUsesVerifiedPrefixOfADriftedCopy(t *testing.T) {
 	n.writeFile(t, "src/big.bin", body)
 	n.scanAndApply(t)
 	local, _, _ := n.ix.Get("src/big.bin")
-	if got := len(local.Blocks); got != 3 {
+	if got := local.NumBlocks(); got != 3 {
 		t.Fatalf("setup: %d block(s), want 3 (block size %d)", got, bs)
 	}
 	addOnlyPeerView(t, n, "src/big.bin", "dst/big.bin")

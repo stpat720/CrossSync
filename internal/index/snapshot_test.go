@@ -1,6 +1,7 @@
 package index
 
 import (
+	"crosssync/internal/hash"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -93,7 +94,7 @@ func TestMetaSnapshotMatchesRows(t *testing.T) {
 	}
 	defer func() { _ = ix.Close() }()
 	files := []*FileInfo{
-		{Name: "a.bin", Type: TypeFile, Size: 11, ModifiedS: 1700000000, ModifiedNs: 5, BlockSize: 64, Blocks: [][]byte{{1, 2, 3}}},
+		{Name: "a.bin", Type: TypeFile, Size: 11, ModifiedS: 1700000000, ModifiedNs: 5, BlockSize: 64, Blocks: hash.Flatten([][]byte{{1, 2, 3}})},
 		{Name: "d", Type: TypeDirectory},
 		{Name: "d/b.bin", Type: TypeFile, Size: 22, ModifiedS: 1700000123, ModifiedNs: 7},
 		{Name: "link", Type: TypeSymlink},

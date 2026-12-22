@@ -17,7 +17,8 @@ import (
 func blockFingerprint(fi *index.FileInfo) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d/%d:", fi.Size, fi.BlockSize)
-	for _, h := range fi.Blocks {
+	{
+		h := fi.Blocks
 		b.Write(h)
 	}
 	return b.String()
@@ -34,7 +35,7 @@ func indexFingerprint(t *testing.T, n *Node) map[string]string {
 	out := map[string]string{}
 	if err := f.Ix.ListAll(func(fi *index.FileInfo) error {
 		out[fi.Name] = fmt.Sprintf("%d/%d.%09d/del=%v/blocks=%d/%x",
-			fi.Size, fi.ModifiedS, fi.ModifiedNs, fi.Deleted, len(fi.Blocks), fi.Blocks)
+			fi.Size, fi.ModifiedS, fi.ModifiedNs, fi.Deleted, fi.NumBlocks(), fi.Blocks)
 		return nil
 	}); err != nil {
 		t.Fatal(err)

@@ -74,7 +74,7 @@ func TestGateHoldsNewFileThenSettles(t *testing.T) {
 	}
 	for _, c := range changes {
 		if c.Info.Name == "a.txt" {
-			if len(c.Info.Blocks) != 1 || !bytesEqual(c.Info.Blocks[0], hash.HashBytes([]byte("hello"))) {
+			if c.Info.NumBlocks() != 1 || !bytesEqual(c.Info.Block(0), hash.HashBytes([]byte("hello"))) {
 				t.Fatalf("a.txt blocks = %x, want the hash of \"hello\"", c.Info.Blocks)
 			}
 		}

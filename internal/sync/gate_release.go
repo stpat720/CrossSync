@@ -107,7 +107,7 @@ func (e *Engine) RecordOutOfGateRename(from, to string) error {
 	if !ok || fi.Deleted {
 		return fmt.Errorf("record release %s -> %s: target not indexed", from, to)
 	}
-	e.recordReleaseLocked(from, to, fi.Size, fi.Blocks)
+	e.recordReleaseLocked(from, to, fi.Size, fi.BlockHashes())
 	return e.saveReleasesLocked()
 }
 
@@ -255,12 +255,12 @@ func (e *Engine) releaseMoveLocked(m Move, local *index.FileInfo, preserve bool)
 }
 
 // equalBlocks reports whether two block-hash lists are identical.
-func equalBlocks(a, b [][]byte) bool {
-	if len(a) != len(b) {
+func equalBlocks(a []byte, b [][]byte) bool {
+	if len(a) != len(b)*index.BlockHashSize {
 		return false
 	}
-	for i := range a {
-		if !bytes.Equal(a[i], b[i]) {
+	for i := range b {
+		if !bytes.Equal(a[i*index.BlockHashSize:(i+1)*index.BlockHashSize], b[i]) {
 			return false
 		}
 	}

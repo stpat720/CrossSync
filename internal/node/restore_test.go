@@ -70,7 +70,7 @@ func TestRestoreFromBackupNeedsNoReAdd(t *testing.T) {
 		if now.Version.Compare(was.Version) != 0 {
 			t.Fatalf("%q version vector changed across the restore: %v -> %v", name, was.Version, now.Version)
 		}
-		if now.Size != was.Size || now.Type != was.Type || len(now.Blocks) != len(was.Blocks) {
+		if now.Size != was.Size || now.Type != was.Type || now.NumBlocks() != was.NumBlocks() {
 			t.Fatalf("%q content identity changed across the restore", name)
 		}
 	}

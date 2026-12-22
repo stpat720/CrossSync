@@ -1,6 +1,7 @@
 package node
 
 import (
+	"crosssync/internal/hash"
 	"crosssync/internal/index"
 	"crosssync/internal/protocol"
 )
@@ -18,7 +19,7 @@ func toFileMessage(fi *index.FileInfo) protocol.FileMessage {
 		Invalid:    fi.Invalid,
 		Version:    fi.Version,
 		BlockSize:  fi.BlockSize,
-		Blocks:     fi.Blocks,
+		Blocks:     fi.BlockHashes(),
 	}
 }
 
@@ -35,6 +36,6 @@ func fromFileMessage(fm *protocol.FileMessage) *index.FileInfo {
 		Invalid:    fm.Invalid,
 		Version:    fm.Version,
 		BlockSize:  fm.BlockSize,
-		Blocks:     fm.Blocks,
+		Blocks:     hash.Flatten(fm.Blocks),
 	}
 }

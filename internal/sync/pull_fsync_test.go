@@ -34,7 +34,7 @@ func offerPeerFile(t *testing.T, n *testNode, files map[string]string) map[strin
 		}
 		target := &index.FileInfo{
 			Name: name, Type: index.TypeFile,
-			Size: int64(len(body)), BlockSize: int32(bs), Blocks: blocks,
+			Size: int64(len(body)), BlockSize: int32(bs), Blocks: hash.Flatten(blocks),
 			ModifiedS: 1900000000, Version: version.New().Bump(2),
 		}
 		out[name] = target

@@ -76,8 +76,8 @@ func TestScanAddsAndSkipsUnchanged(t *testing.T) {
 	// big.dat (300 KiB) must have been block-hashed.
 	for _, c := range changes {
 		if c.Info.Name == "big.dat" {
-			if len(c.Info.Blocks) < 2 {
-				t.Fatalf("big.dat should have >= 2 blocks, got %d", len(c.Info.Blocks))
+			if c.Info.NumBlocks() < 2 {
+				t.Fatalf("big.dat should have >= 2 blocks, got %d", c.Info.NumBlocks())
 			}
 			if c.Info.BlockSize != 128*1024 {
 				t.Fatalf("big.dat block size = %d, want 128KiB", c.Info.BlockSize)
@@ -272,10 +272,10 @@ func TestScanHashesMatchContent(t *testing.T) {
 	changes, _ := s.Scan()
 	for _, c := range changes {
 		if c.Info.Name == "f.txt" {
-			if len(c.Info.Blocks) != 1 {
+			if c.Info.NumBlocks() != 1 {
 				t.Fatalf("expected 1 block")
 			}
-			if !bytesEqual(c.Info.Blocks[0], hash.HashBytes([]byte(content))) {
+			if !bytesEqual(c.Info.Block(0), hash.HashBytes([]byte(content))) {
 				t.Fatalf("hash does not match content")
 			}
 		}
@@ -465,8 +465,8 @@ func TestCheapRenameDowngradesOnMismatch(t *testing.T) {
 	for _, c := range changes {
 		if c.Kind == Added && c.Info.Name == "folder2/a.txt" {
 			addedOK = true
-			if len(c.Info.Blocks) != 1 || !bytesEqual(c.Info.Blocks[0], hash.HashBytes([]byte("BBBB"))) {
-				t.Fatalf("folder2/a.txt blocks do not match BBBB: %x", c.Info.Blocks[0])
+			if c.Info.NumBlocks() != 1 || !bytesEqual(c.Info.Block(0), hash.HashBytes([]byte("BBBB"))) {
+				t.Fatalf("folder2/a.txt blocks do not match BBBB: %x", c.Info.Block(0))
 			}
 		}
 	}

@@ -2043,12 +2043,12 @@ func (s *Scanner) cheapRenames(toHash *[]pending, seen map[string]bool, inScope 
 }
 
 // equalBlocks reports whether two block-hash lists are identical.
-func equalBlocks(a, b [][]byte) bool {
-	if len(a) != len(b) {
+func equalBlocks(a [][]byte, b []byte) bool {
+	if len(a)*index.BlockHashSize != len(b) {
 		return false
 	}
-	for i := range a {
-		if !bytes.Equal(a[i], b[i]) {
+	for i, h := range a {
+		if !bytes.Equal(h, b[i*index.BlockHashSize:(i+1)*index.BlockHashSize]) {
 			return false
 		}
 	}
@@ -2060,12 +2060,10 @@ func equalBlocks(a, b [][]byte) bool {
 // identical content.
 func contentKey(fi *index.FileInfo) string {
 	var b bytes.Buffer
-	b.Grow(16 + 32*len(fi.Blocks))
+	b.Grow(16 + len(fi.Blocks))
 	b.WriteString(strconv.FormatInt(fi.Size, 10))
 	b.WriteByte(0)
-	for _, blk := range fi.Blocks {
-		b.Write(blk)
-	}
+	b.Write(fi.Blocks)
 	return b.String()
 }
 
@@ -2275,7 +2273,7 @@ func (s *Scanner) hashPending(pendings []pending, sink func([]Change) error, onD
 					Mode:       p.mode,
 					Type:       index.TypeFile,
 					BlockSize:  int32(blockSize),
-					Blocks:     blocks,
+					Blocks:     hash.Flatten(blocks),
 				}}
 				// A verified scan re-hashes even unchanged files: identical
 				// content means the stat moved but nothing was written, so

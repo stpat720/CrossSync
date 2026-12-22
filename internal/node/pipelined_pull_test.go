@@ -54,7 +54,7 @@ func TestWindowedPullMultiBlockIntegrity(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("indexed entry missing on b: ok=%v err=%v", ok, err)
 	}
-	if len(fi.Blocks) < pullWindowSize {
-		t.Fatalf("file has %d blocks; need more than the %d-deep window to exercise pipelining", len(fi.Blocks), pullWindowSize)
+	if fi.NumBlocks() < pullWindowSize {
+		t.Fatalf("file has %d blocks; need more than the %d-deep window to exercise pipelining", fi.NumBlocks(), pullWindowSize)
 	}
 }

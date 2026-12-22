@@ -1306,7 +1306,7 @@ func (s *Service) restoreFile(f *node.Folder, path string, write func() error, r
 		Mode:       uint32(st.Mode().Perm()),
 		Type:       index.TypeFile,
 		BlockSize:  int32(blockSize),
-		Blocks:     blocks,
+		Blocks:     hash.Flatten(blocks),
 	}); err != nil {
 		return err
 	}

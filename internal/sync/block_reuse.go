@@ -147,8 +147,8 @@ func (e *Engine) dirDonors(dir string) map[string][]donorLoc {
 			return nil
 		}
 		files++
-		for i := range fi.Blocks {
-			key := string(fi.Blocks[i])
+		for i := 0; i < fi.NumBlocks(); i++ {
+			key := string(fi.Block(i))
 			owners := locs[key]
 			if len(owners) >= maxOwnersPerBlock {
 				continue // two candidates is enough: a third never gets reached
@@ -278,10 +278,10 @@ func (e *Engine) FillBlocksFromLocal(p *Pull) (int, int64, error) {
 // its index entry), and it deliberately does not touch BytesDown — no byte
 // crossed the wire, so counting it would make the transfer metric lie.
 func (p *Pull) writeLocalBlock(idx int, data []byte) error {
-	if idx < 0 || idx >= len(p.info.Blocks) {
+	if idx < 0 || idx >= p.info.NumBlocks() {
 		return fmt.Errorf("block %d out of range", idx)
 	}
-	if !bytes.Equal(hash.HashBytes(data), p.info.Blocks[idx]) {
+	if !bytes.Equal(hash.HashBytes(data), p.info.Block(idx)) {
 		return fmt.Errorf("local block %d does not match the peer's hash", idx)
 	}
 	bs := int64(p.info.BlockSize)

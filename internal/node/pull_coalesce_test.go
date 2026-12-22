@@ -106,7 +106,7 @@ func TestCoalescedPullIsByteExact(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("missing index entry: ok=%v err=%v", ok, err)
 	}
-	blocks := len(fi.Blocks)
+	blocks := fi.NumBlocks()
 	if reqs := log.requests(); reqs >= blocks {
 		t.Fatalf("%d request(s) for %d blocks: block coalescing did not happen", reqs, blocks)
 	}

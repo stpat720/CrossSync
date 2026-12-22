@@ -850,7 +850,7 @@ func (e *Engine) ApplyLocalChanges(changes []scanner.Change) (applied int, faile
 		if p.change.Kind != scanner.Renamed || !p.change.OutOfGate {
 			continue
 		}
-		e.recordReleaseLocked(p.change.From, p.change.Info.Name, p.change.Info.Size, p.change.Info.Blocks)
+		e.recordReleaseLocked(p.change.From, p.change.Info.Name, p.change.Info.Size, p.change.Info.BlockHashes())
 		gateRenames++
 	}
 	if gateRenames > 0 {
@@ -1514,12 +1514,10 @@ func (e *Engine) PlanMoves(peerID uint64) ([]Move, error) {
 // indexed files, vice versa). Used to group move sources and targets.
 func contentKey(fi *index.FileInfo) string {
 	var b bytes.Buffer
-	b.Grow(16 + 32*len(fi.Blocks))
+	b.Grow(16 + len(fi.Blocks))
 	b.WriteString(strconv.FormatInt(fi.Size, 10))
 	b.WriteByte(0)
-	for _, blk := range fi.Blocks {
-		b.Write(blk)
-	}
+	b.Write(fi.Blocks)
 	return b.String()
 }
 
@@ -1747,7 +1745,7 @@ func (e *Engine) Execute(plan *OverwritePlan) (*index.FileInfo, error) {
 			// The hashes taken above describe exactly these bytes: the rename
 			// does not change content, so the copy carries a usable block list
 			// and a peer pulling it verifies and writes real bytes.
-			BlockSize: int32(copyBSize), Blocks: copyBlocks,
+			BlockSize: int32(copyBSize), Blocks: hash.Flatten(copyBlocks),
 		}
 		if err := e.Ix.Put(conflictFI); err != nil {
 			return nil, err
@@ -1832,16 +1830,16 @@ func (e *Engine) StartPull(name string, peerID uint64) (*Pull, error) {
 	if bs <= 0 {
 		bs = int64(hash.MinBlockSize)
 	}
-	written := make([]bool, len(global.Blocks))
+	written := make([]bool, global.NumBlocks())
 	// Resume path: reuse a valid partial temp if one exists. Only a temp of
 	// the exact expected size is trusted; the per-block re-verify below
 	// establishes which prefix of blocks is actually valid.
 	if fi, serr := os.Stat(tmp); serr == nil && fi.Size() == global.Size {
 		if f, oerr := os.OpenFile(tmp, os.O_RDWR, 0); oerr == nil {
-			for i := range global.Blocks {
+			for i := 0; i < global.NumBlocks(); i++ {
 				sz := blockSizeAt(global, i)
 				buf := make([]byte, sz)
-				if _, rerr := f.ReadAt(buf, int64(i)*bs); rerr != nil || !bytes.Equal(hash.HashBytes(buf), global.Blocks[i]) {
+				if _, rerr := f.ReadAt(buf, int64(i)*bs); rerr != nil || !bytes.Equal(hash.HashBytes(buf), global.Block(i)) {
 					break // this block (and everything after) is not yet valid
 				}
 				written[i] = true
@@ -2021,7 +2019,7 @@ func (e *Engine) reuseCandidates(key string) []string {
 // NeedBlocks returns the blocks still missing.
 func (p *Pull) NeedBlocks() []BlockNeed {
 	var out []BlockNeed
-	for i := range p.info.Blocks {
+	for i := 0; i < p.info.NumBlocks(); i++ {
 		if p.written[i] {
 			continue
 		}
@@ -2029,7 +2027,7 @@ func (p *Pull) NeedBlocks() []BlockNeed {
 			Index:  i,
 			Offset: int64(i) * int64(p.info.BlockSize),
 			Size:   blockSizeAt(p.info, i),
-			Hash:   p.info.Blocks[i],
+			Hash:   p.info.Block(i),
 		})
 	}
 	return out
@@ -2037,10 +2035,10 @@ func (p *Pull) NeedBlocks() []BlockNeed {
 
 // ReceiveBlock verifies and writes one block. Hash mismatches are rejected.
 func (p *Pull) ReceiveBlock(idx int, data []byte) error {
-	if idx < 0 || idx >= len(p.info.Blocks) {
+	if idx < 0 || idx >= p.info.NumBlocks() {
 		return fmt.Errorf("block index %d out of range", idx)
 	}
-	if !bytes.Equal(hash.HashBytes(data), p.info.Blocks[idx]) {
+	if !bytes.Equal(hash.HashBytes(data), p.info.Block(idx)) {
 		return fmt.Errorf("block %d hash mismatch (bad transfer)", idx)
 	}
 	if _, err := p.f.WriteAt(data, int64(idx)*int64(p.info.BlockSize)); err != nil {
@@ -2523,15 +2521,7 @@ func sameContent(a, b *index.FileInfo) bool {
 	if a.Type != b.Type || a.Size != b.Size {
 		return false
 	}
-	if len(a.Blocks) != len(b.Blocks) {
-		return false
-	}
-	for i := range a.Blocks {
-		if !bytes.Equal(a.Blocks[i], b.Blocks[i]) {
-			return false
-		}
-	}
-	return true
+	return bytes.Equal(a.Blocks, b.Blocks)
 }
 
 // identicalContent reports whether a and b are PROVABLY the same bytes: same

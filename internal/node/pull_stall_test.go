@@ -38,7 +38,7 @@ func TestPullStallGuardFires(t *testing.T) {
 		Type:      index.TypeFile,
 		Version:   version.New().Bump(peerID),
 		BlockSize: hash.MinBlockSize,
-		Blocks:    blocks,
+		Blocks:    hash.Flatten(blocks),
 	}}, false)
 
 	// A peer that accepts, reads everything and NEVER answers: the socket stays

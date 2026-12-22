@@ -90,7 +90,7 @@ func stalledPullNode(t *testing.T) (*Node, []byte, uint64) {
 		Type:      index.TypeFile,
 		Version:   version.New().Bump(peerID),
 		BlockSize: hash.MinBlockSize,
-		Blocks:    blocks,
+		Blocks:    hash.Flatten(blocks),
 	}}, false)
 	return b, data, peerID
 }

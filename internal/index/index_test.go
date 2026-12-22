@@ -29,7 +29,7 @@ func TestPutGetDelete(t *testing.T) {
 		Type:      TypeFile,
 		Version:   version.New().Bump(7).Bump(9),
 		BlockSize: 128 * 1024,
-		Blocks:    [][]byte{hash.HashBytes([]byte("block"))},
+		Blocks:    hash.Flatten([][]byte{hash.HashBytes([]byte("block"))}),
 	}
 	if err := ix.Put(fi); err != nil {
 		t.Fatal(err)
@@ -51,7 +51,7 @@ func TestPutGetDelete(t *testing.T) {
 	if !got.Version.Equal(version.Vector{7: 1, 9: 1}) {
 		t.Fatalf("version round trip failed: %v", got.Version)
 	}
-	if len(got.Blocks) != 1 || !equalBytes(got.Blocks[0], hash.HashBytes([]byte("block"))) {
+	if got.NumBlocks() != 1 || !equalBytes(got.Block(0), hash.HashBytes([]byte("block"))) {
 		t.Fatalf("blocks round trip failed")
 	}
 

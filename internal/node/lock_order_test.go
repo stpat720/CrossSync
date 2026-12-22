@@ -47,7 +47,7 @@ func batchChanges(names ...string) []scanner.Change {
 			Kind: scanner.Added,
 			Info: &index.FileInfo{
 				Name: name, Size: int64(10 + i), Type: index.TypeFile,
-				ModifiedS: 1770000000, Blocks: [][]byte{[]byte(strings.Repeat("x", 32))},
+				ModifiedS: 1770000000, Blocks: []byte(strings.Repeat("x", 32)),
 			},
 		})
 	}

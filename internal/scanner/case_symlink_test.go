@@ -106,8 +106,8 @@ func TestSymlinkIsIndexedWithoutHashing(t *testing.T) {
 	if linkChange.Info.Type != index.TypeSymlink {
 		t.Fatalf("symlink indexed as type %v, want TypeSymlink", linkChange.Info.Type)
 	}
-	if len(linkChange.Info.Blocks) != 0 {
-		t.Fatalf("symlink was hashed (%d blocks): it must never carry the target's content", len(linkChange.Info.Blocks))
+	if linkChange.Info.NumBlocks() != 0 {
+		t.Fatalf("symlink was hashed (%d blocks): it must never carry the target's content", linkChange.Info.NumBlocks())
 	}
 }
 

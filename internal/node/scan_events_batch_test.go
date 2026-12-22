@@ -153,7 +153,7 @@ func TestScanCommitBatchKeepsPerFileDeletionsAndEdits(t *testing.T) {
 		scanner.Change{Kind: scanner.Deleted, Info: &index.FileInfo{Name: "src/gone-2.bin", Type: index.TypeFile}},
 		scanner.Change{Kind: scanner.Modified, Info: &index.FileInfo{
 			Name: "src/edited.bin", Size: 99, Type: index.TypeFile,
-			ModifiedS: 1770000001, Blocks: [][]byte{[]byte(strings.Repeat("y", 32))},
+			ModifiedS: 1770000001, Blocks: []byte(strings.Repeat("y", 32)),
 		}},
 		scanner.Change{Kind: scanner.Skipped, Info: &index.FileInfo{Name: "src/junk.tmp", Type: index.TypeFile}, Rule: "*.tmp"},
 	)

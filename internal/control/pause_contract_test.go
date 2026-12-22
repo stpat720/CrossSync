@@ -29,7 +29,8 @@ func ctrlWrite(t *testing.T, root, rel, content string) {
 
 func ctrlBlocks(fi *index.FileInfo) string {
 	var b strings.Builder
-	for _, h := range fi.Blocks {
+	{
+		h := fi.Blocks
 		b.Write(h)
 	}
 	return b.String()

@@ -24,7 +24,7 @@ import (
 // list is refused outright. Nothing is written unless the whole run verifies, so
 // a partly-bad response cannot leave a half-updated temp.
 func (p *Pull) ReceiveBlocks(first int, data []byte) error {
-	if first < 0 || first >= len(p.info.Blocks) {
+	if first < 0 || first >= p.info.NumBlocks() {
 		return fmt.Errorf("run start %d out of range", first)
 	}
 	bs := int64(p.info.BlockSize)
@@ -33,14 +33,14 @@ func (p *Pull) ReceiveBlocks(first int, data []byte) error {
 	}
 	pos, idx := 0, first
 	for pos < len(data) {
-		if idx >= len(p.info.Blocks) {
+		if idx >= p.info.NumBlocks() {
 			return fmt.Errorf("run of %d bytes overruns the block list at %d", len(data), idx)
 		}
 		size := blockSizeAt(p.info, idx)
 		if pos+size > len(data) {
 			return fmt.Errorf("run is %d bytes short of block %d", pos+size-len(data), idx)
 		}
-		if !bytes.Equal(hash.HashBytes(data[pos:pos+size]), p.info.Blocks[idx]) {
+		if !bytes.Equal(hash.HashBytes(data[pos:pos+size]), p.info.Block(idx)) {
 			return fmt.Errorf("block %d hash mismatch (bad transfer)", idx)
 		}
 		pos += size
