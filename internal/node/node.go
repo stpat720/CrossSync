@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"os"
@@ -3423,11 +3424,55 @@ func (n *Node) RemoveConflict(folder, name string) error {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("path escapes folder root")
 	}
-	if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if _, err := f.Engine.ApplyLocalChange(scanner.Deleted, &index.FileInfo{Name: name, Type: index.TypeFile}); err != nil {
-		return err
+	// A conflict copy can be a DIRECTORY: the conflict policy renames a whole
+	// folder to name.sync-conflict-..., and older runs left nested trees like
+	// testdata.sync-conflict-..../...sync-conflict-.../p6 on the Assets share.
+	// os.Remove only takes an empty directory, so a tree is removed
+	// bottom-up and EVERY entry under it is tombstoned — the deletion then
+	// propagates to the peers, which is what clears their stuck
+	// "cannot apply: mkdir ... file name too long" pending entries.
+	info, serr := os.Lstat(abs)
+	if serr == nil && info.IsDir() {
+		var rels []string
+		werr := filepath.WalkDir(abs, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, rerr := filepath.Rel(f.Root, p)
+			if rerr != nil {
+				return rerr
+			}
+			rels = append(rels, filepath.ToSlash(rel))
+			return nil
+		})
+		if werr != nil && !os.IsNotExist(werr) {
+			return werr
+		}
+		// Deepest first (WalkDir is parent-first): a directory's tombstone
+		// must never be sent ahead of its children's.
+		for i := len(rels) - 1; i >= 0; i-- {
+			nm := rels[i]
+			cur, have, gerr := f.Ix.Get(nm)
+			if gerr != nil {
+				return gerr
+			}
+			if !have || cur.Deleted {
+				continue
+			}
+			if _, err := f.Engine.ApplyLocalChange(scanner.Deleted, &index.FileInfo{Name: nm, Type: cur.Type}); err != nil {
+				return err
+			}
+		}
+		if err := os.RemoveAll(abs); err != nil {
+			return err
+		}
+	} else {
+		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if _, err := f.Engine.ApplyLocalChange(scanner.Deleted, &index.FileInfo{Name: name, Type: index.TypeFile}); err != nil {
+			return err
+		}
 	}
 	// The conflict is settled (the winner is kept): clear open conflict
 	// events for the copy and its original file so the badge/attention

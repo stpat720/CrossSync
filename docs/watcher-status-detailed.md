@@ -544,6 +544,35 @@ Not fixed yet — design work for the next phase.
       Dec 4, 5 per day — all the same 5 paths), and the round sits at 76/81.
       They only exist in Tower's index (the source); removing them on Tower is
       what closes the round.
+- [x] A conflict copy that is a DIRECTORY can be resolved: `RemoveConflict`
+      (DELETE /api/folders/{id}/files/{name}) walks the tree, tombstones every
+      entry deepest-first and `os.RemoveAll`s it. Before, `os.Remove` only took
+      an empty directory, so the nested `testdata.sync-conflict-…` trees could
+      not be cleared through any API. Test
+      `TestRemoveConflictRemovesAConflictDirectoryTree`.
+- [x] NAS-02's 5 stuck `unsynced` "cannot apply: mkdir … file name too long"
+      events auto-resolve once the source tombstones the path: a failed mkdir
+      leaves no local entry, so `reconcileUnsynced` found nothing in the index
+      and kept the event open forever unless the peer had said "no such file".
+      It now also resolves when an authoritative peer view holds a TOMBSTONE
+      for the path (`Engine.PeerTombstoned`); mere absence still keeps it
+      open. Test `TestUnsyncedEventAutoResolvesWhenThePeerTombstonesThePath`
+      (fails pre-fix: 1 open, want 0).
+- [x] Memory budget, first steps (2026-12-22, 0.1.272): the daemon reads its
+      cgroup memory limit at start (v2 `memory.max` / v1
+      `memory.limit_in_bytes`) and sets Go's soft memory limit to 3/4 of it
+      when `GOMEMLIMIT` is unset — the GC now pushes back before the cap
+      instead of being OOM-killed or thrashing at it (previously: default
+      GOGC=100, heap allowed to reach ~2× live, 8.27 GB anon-rss in an 8 GiB
+      container). `GET /api/debug/profile?kind=heap` returns a heap snapshot
+      for the before/after numbers. Measured per-entry view cost with a
+      synthetic 60-block, 2-vector row: 3,899 B/entry (blocks 60×(32+24)=3,360;
+      version map ~200; name+struct+map ~340) — so 1.06M entries ≈ 4.1 GB live
+      per peer view and RSS ≈ 2× that under GOGC=100. A flat-buffer block copy
+      measured 4,028 B (no better: the 24 B slice headers stay) and was
+      reverted. The real reduction is a compact view entry (block hashes as
+      one `[]byte`, version ref without a per-entry map): est. ~2.2 KB/entry,
+      still to do.
 - [x] Stale attention events are auto-resolved: `RecordDrift` now supersedes
       (auto-resolves) the folder's previous "index and disk disagree" record
       before writing its own, and the manual "Check index vs disk" endpoint

@@ -1878,7 +1878,19 @@ func (n *Node) reconcileUnsynced(id string) {
 		// produced a local entry), and that stays open so it keeps being
 		// visible.
 		_, ok, err := f.Ix.Get(p)
-		if err != nil || (!ok && !peerConfirmedGone(reasons[p])) {
+		if err != nil {
+			continue
+		}
+		// The path is not in our index. A peer-confirmed "no such file" settles
+		// it; so does a TOMBSTONE in an authoritative peer view. A failed mkdir
+		// never produced a local entry in the first place (the nested
+		// testdata.sync-conflict-... directories NAS-02 could not create: file
+		// name too long), so Get finds nothing; once the source node deletes
+		// and tombstones the path there is nothing left to apply and the
+		// "cannot apply" event has outlived its condition. Mere absence from
+		// the view is NOT enough — a path the peer never had (ghost.txt) looks
+		// the same and must stay open.
+		if !ok && !peerConfirmedGone(reasons[p]) && !f.Engine.PeerTombstoned(p) {
 			continue
 		}
 		if err := n.Events.ResolveAutoCondition(id, p, events.CatUnsynced, "system"); err != nil {

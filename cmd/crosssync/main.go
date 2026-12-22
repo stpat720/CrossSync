@@ -270,6 +270,11 @@ func cmdServe(args []string) error {
 	n := buildNode(cfg)
 	defer func() { _ = n.Close() }()
 
+	// Point Go's GC at the container's memory limit before any big allocation
+	// (the startup walk, the first index exchange). Without it the GC does not
+	// know the cap and the daemon is OOM-killed or pinned at it.
+	applySoftMemoryLimit(n.Logf)
+
 	n.RecordSystem(events.SevInfo, "daemon started")
 
 	// Shutdown signal, installed BEFORE anything long-running: the startup walk
