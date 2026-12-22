@@ -273,12 +273,19 @@ func (n *Node) SyncAllPeers() error {
 	return nil
 }
 
-// RefreshPendingStats recomputes the cached pending counters for every folder.
+// RefreshPendingStats recomputes the cached pending counters for every folder
+// that is running. A PAUSED folder is skipped: it neither scans nor syncs, no
+// round reads its pending lists, and after a restart building them is a
+// whole-index walk (1.06M rows on Assets; tens of seconds on the 5 s
+// refresher — measured in the goroutine dumps at the 0.1.257 post-restart
+// stalls). Its numbers stay at their last values until a resume; resume's own
+// round rebuilds them.
 func (n *Node) RefreshPendingStats() {
 	for _, f := range n.Folders {
-		if f.Engine != nil {
-			f.Engine.RefreshPendingStats()
+		if f.Engine == nil || f.Paused() {
+			continue
 		}
+		f.Engine.RefreshPendingStats()
 	}
 }
 

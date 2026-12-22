@@ -1245,6 +1245,14 @@ func (e *Engine) sizesFor(names []string) int64 {
 //   - a full rebuild only when the cache is invalid (startup, a failed round
 //     that never planned, a large dirty set), and it is ONE index pass now
 //     (rebuildPendingLocked), not three.
+// PendingRefreshedAt reports when the pending lists were last (re)built, unix
+// nanoseconds (0 = never). The node's 5 s refresher stamps it; a paused folder
+// is skipped there, so its stamp does not move.
+func (e *Engine) PendingRefreshedAt() int64 { return e.Stats.lastPendingRefresh.Load() }
+
+// RefreshPendingStats recomputes the cached pending counters. Cheap when the
+// dirty set is small (a few index lookups); a full ListAll when the cache is
+// invalid — e.g. right after a restart.
 func (e *Engine) RefreshPendingStats() {
 	if last := e.Stats.lastPendingRefresh.Load(); last != 0 &&
 		time.Since(time.Unix(0, last)) < pendingRefreshFloor {

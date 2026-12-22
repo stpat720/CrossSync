@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+
+	"crosssync/internal/walkfd"
 )
 
 // Debounce is how long events are accumulated before a batch is emitted.
@@ -85,8 +87,14 @@ func (w *Watcher) Start() error {
 
 // addTree recursively adds a watch to every directory under dir, skipping
 // reserved namespaces (our own staging/versioning areas).
+//
+// walkfd: the install is one walk of the whole share (108,450 directories on
+// the Assets folder) and on shfs filepath.WalkDir's full-path lstat makes it
+// ~4.6x slower than fstatat on the open dirfd — the same reason the scanner
+// walk moved to walkfd. A boot or resume waits for this walk before the
+// folder is watched.
 func (w *Watcher) addTree(dir string) error {
-	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	return walkfd.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if os.IsNotExist(err) {
 				return nil
