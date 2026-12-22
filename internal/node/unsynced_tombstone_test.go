@@ -37,7 +37,8 @@ func TestUnsyncedEventAutoResolvesWhenThePeerNoLongerHoldsThePath(t *testing.T) 
 	f.Engine.EndPeerViewExchange(2)
 	if _, err := n.Events.Record(&events.Event{
 		TS: time.Now(), Folder: "data", Path: p, Category: events.CatUnsynced, Severity: events.SevWarn,
-		Reason: "cannot apply: mkdir /mnt/user/assets/" + p + ": file name too long",
+		// The stored (truncated) wording of the live records: the error tail is cut.
+		Reason: "cannot apply: mkdir /mnt/user/assets/" + p,
 	}); err != nil {
 		t.Fatal(err)
 	}

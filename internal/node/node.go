@@ -1471,6 +1471,13 @@ func classifyProblem(err error) string {
 		return "permission denied — check PUID/PGID ownership"
 	case strings.Contains(s, "read-only file system"), strings.Contains(s, "erofs"):
 		return "share is read-only — check the SMB export / array mode"
+	case strings.Contains(s, "file name too long"), strings.Contains(s, "name too long"), strings.Contains(s, "enametoolong"):
+		// A permanent local failure: the path can never be created here. Named
+		// explicitly so the reason survives the default 140-char cut (the
+		// truncated default, "cannot apply: mkdir /mnt/user/assets/testdata...",
+		// lost the "file name too long" tail and with it the only marker that
+		// told reconcileUnsynced this failure cannot resolve itself).
+		return "path name too long for this share's filesystem (ENAMETOOLONG) — cannot be created here"
 	case strings.Contains(s, "hash mismatch"), strings.Contains(s, "bad transfer"):
 		return "transfer failed hash verification — will re-request"
 	case strings.Contains(s, "block request failed"):

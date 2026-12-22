@@ -1926,7 +1926,12 @@ func (n *Node) reconcileUnsynced(id string) {
 // too long"). Such a path is never indexed here; once no peer view holds it
 // live any more, the "cannot apply" event has outlived its condition.
 func permanentlyUncreatable(reason string) bool {
-	return strings.Contains(reason, "file name too long") || strings.Contains(reason, "ENAMETOOLONG")
+	return strings.Contains(reason, "file name too long") || strings.Contains(reason, "ENAMETOOLONG") ||
+		// Older records carry the default wording, cut at 140 chars before the
+		// error tail ("cannot apply: mkdir <path>...: file name too long" lost
+		// the last words). An unclassified mkdir failure on a path that is
+		// absent here, not owed and in no peer view has nothing left to retry.
+		strings.HasPrefix(reason, "cannot apply: mkdir ")
 }
 
 // peerConfirmedGone reports whether an unsynced reason is the peer's own
