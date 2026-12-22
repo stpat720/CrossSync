@@ -1675,6 +1675,14 @@ func (n *Node) CleanupPeerState(peerID uint64) {
 // transfer). Only safe to call when no transfer is in flight (daemon
 // startup): a live transfer needs its own temp for the duration of the
 // write. Returns the total number of temp files removed.
+//
+// It WALKS EVERY FOLDER'S WHOLE TREE (same-directory .sfx-* temps live at
+// any depth), so it must not hold the folder's write lock while it walks:
+// held, it parked every scan start behind the walk. Measured live after a
+// restart: a resume's first pass sat at f.mu.RLock for 37–52 s while this
+// swept the 1.06M-entry Assets folder. Paused folders are skipped — they are
+// not scanned or transferred by design, and walking a parked share is the
+// opposite of what pausing asked for; the next boot sweeps them once resumed.
 func (n *Node) CleanupStaleTemps() (int, error) {
 	n.foldersMu.RLock()
 	ids := make([]string, 0, len(n.Folders))
@@ -1686,12 +1694,21 @@ func (n *Node) CleanupStaleTemps() (int, error) {
 	total := 0
 	for _, id := range ids {
 		f, ok := n.lookupFolder(id)
-		if !ok || f.Stager == nil {
+		if !ok {
 			continue
 		}
-		f.mu.Lock()
-		n, err := f.Stager.CleanupOrphans()
-		f.mu.Unlock()
+		if f.Paused() {
+			continue
+		}
+		// Read the stager pointer under the read lock (a folder edit can
+		// re-point it); the sweep itself runs unlocked.
+		f.mu.RLock()
+		st := f.Stager
+		f.mu.RUnlock()
+		if st == nil {
+			continue
+		}
+		n, err := st.CleanupOrphans()
 		if err != nil {
 			return total, err
 		}

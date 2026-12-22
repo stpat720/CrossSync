@@ -10,10 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"crosssync/internal/walkfd"
 )
 
 // ReservedDir is the central temp directory name inside a share.
@@ -262,7 +265,10 @@ func (s *Stager) moveCopyFallback(srcAbs, targetAbs, rel string, modTime time.Ti
 // removed.
 func (s *Stager) CleanupOrphans() (int, error) {
 	removed := 0
-	err := filepath.WalkDir(s.root, func(path string, d os.DirEntry, walkErr error) error {
+	// walkfd: dirfd-relative stat — this walks the whole share, and on shfs
+	// filepath.WalkDir's full-path lstat was ~4.6x slower (same reason the
+	// scanner walk moved to it).
+	err := walkfd.WalkDir(s.root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil // unreadable entry: skip
 		}
