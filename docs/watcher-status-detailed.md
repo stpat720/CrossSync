@@ -181,6 +181,7 @@ the 60 s idle TTL has closed the handle (testing tool only).
 | `f97b582` | 0.1.257 | **Covering index for `Stats`** (schema 3): `files_stats(deleted, type, size, name)`, `INDEXED BY`; the aggregate no longer scans the table (every row carries the `blocks` blob). Local 200k rows: 245 → 97 ms. |
 | `f17513b` | 0.1.259 | **Boot stale-temp sweep no longer blocks scans** — `CleanupStaleTemps` skips paused folders, reads `f.Stager` under `RLock` and runs the whole-tree sweep unlocked (it held `f.mu.Lock` for the walk: 37–52 s resume delay after a restart); `CleanupOrphans` walks with `walkfd`. Tests `TestCleanupStaleTempsSkipsPausedFolders`, `TestCleanupStaleTempsDoesNotHoldTheFolderLock`. |
 | `9acfedb` | 0.1.261 | **Full walk is a daily backstop; lost watch events counted and caught up** — `scan.full_interval`/`full_max` defaults 3m/15m → 24h/24h; watcher counts fsnotify overflow (1) and dropped batches (paths) into `watcher_missed` (`/api/status` field + `crosssync_folder_watcher_missed_total` metric) and signals `Lost()`; the folder consumer runs one full catch-up pass. Tests `TestWatcherCountsDroppedBatch`, `TestWatcherCountsOverflow`, `TestLostWatchEventTriggersAFullCatchUpPass`. |
+| `218b35c` | 0.1.263 | **Hygiene fixes** — conflict copies counted as files only (`type IN (0,2)`; a conflict dir no longer counts); `CheckDrift` applies the include (whitelist) gate like the scanner; a file that fails to hash (unreadable / I/O error) is logged — first five per pass with path + error, then a count (`Scanner.SetLogf` → `n.Logf`). Live: the log named the unreadable `.BvMUBI` partial (`permission denied`; daemon is uid 99, the file root:root 0600). Tests `TestStatsConflictCountsFilesOnly`, `TestDriftCheckAppliesTheIncludeGate`, `TestHashFailureIsLogged` (non-root unix). |
 
 Supporting work already deployed (same arc): watcher `Change{Path,Removed}` with
 one-pass delete confirmation (15+ min → 21 s); `Stats()` cache (0.1.200); walk worker
@@ -301,9 +302,15 @@ pair kept the last served files open indefinitely. Fixed in `247ebe3`
    `crosssync_folder_watcher_missed_total`) and trigger a full catch-up pass
    (fsnotify overflow = 1, dropped batch = its path count).
 5. **Prod hygiene:** nested `testdata.sync-conflict-…` dirs (path too long → pending
-   forever); `.BvMUBI` partial counts drift-unknown (drift/scanner exclusions differ);
-   conflict count includes dirs; `events.db-wal` 396 MB; memory cap only via
-   `docker update` (8 GiB), not compose.
+   forever); the `.BvMUBI` partial (`3D/Hum3D/Peugeot/.Peugeot iOn 2011 3D
+   model.rar.BvMUBI`, 13 MB, root:root 0600) is unreadable to the daemon —
+   the container runs as **uid 99 (gid 100)**, `docker exec` is root, which is
+   why manual reads worked; the scanner skips it (now logged:
+   `scanner: …: hash failed: … permission denied`, 0.1.263) so it shows as
+   drift-unknown, correctly; deleting it needs the operator's approval (root-
+   owned);
+   conflict count = files only and drift include gate fixed in 0.1.263;
+   `events.db-wal` 396 MB; memory cap only via `docker update` (8 GiB), not compose.
 6. **Earlier sync wedge** (Dec 20/21): "every folder is already syncing (cap 4)" for
    hours; not seen in the last 15 min of logs, not reproduced after restart.
 
@@ -379,22 +386,26 @@ for them), but the refresher itself is busy that long.
 
 ## 9. Current machine state (end of 2026-12-21)
 
-- **Tower** `192.168.18.36:55556`: **0.1.261**, container running, 8 GiB cap
+- **Tower** `192.168.18.36:55556`: **0.1.263**, container running, 8 GiB cap
   (`docker update`; host lacks swap limit support). TestSync 741 files, pending
   0/0, shared_peers 1; Assets **paused** (1,061,390 files; index schema 3).
-- **NAS-02** `100.87.122.41:55556`: **0.1.261**, TestSync 741, pending 0/0,
+- **NAS-02** `100.87.122.41:55556`: **0.1.263**, TestSync 741, pending 0/0,
   shared_peers 1; Assets paused (1,061,322). Never SSH into NAS-02 without
   explicit permission.
 - Both connected, TestSync shared both ways. CI green for
   `560c5ac` (0.1.253), `777d85e` (0.1.254), `92e5754` (0.1.255),
   `d12f98f` (0.1.256), `f97b582` (0.1.257), `f17513b` (0.1.259),
-  `9acfedb` (0.1.261) — runs 50970683395, 50972039911, 50973133480,
-  50974976515, 50978075434, 51048094523. 0.1.260 was the docs-only build of
-  `9a88a4d`; both nodes were updated 0.1.259 → 0.1.261 via `/api/update/apply`
-  at 06:42–06:43.
+  `9acfedb` (0.1.261), `218b35c` (0.1.263) — runs 50970683395, 50972039911,
+  50973133480, 50974976515, 50978075434, 51048094523, 51051855975. 0.1.260
+  was the docs-only build of `9a88a4d`, 0.1.262 of `548f48a`; both nodes
+  updated 0.1.261 → 0.1.263 via `/api/update/apply` at 07:02–07:03.
 - Startup log on 0.1.261: `startup scan finished in 261ms; next full safety
   scan in 24h0m0s`; `watcher_missed` 0 and the metric present on both nodes
   (0.1.261 restarted at 06:42 UTC / 00:42 local).
+- 07:03–07:08 (0.1.263): one Assets pass on Tower — 1,169,843 walked, 1 file
+  hashed (failed: the `.BvMUBI` partial, permission denied), pass finished
+  clean; Assets paused again. The new `scanner:` log line is the proof the
+  hash-failure instrumentation works on the live box.
 - Note (00:04–00:17): the UI/a caller resumed Assets on Tower right after the
   0.1.258 restart; it ran one full pass on 0.1.259 (started 00:12:40 after a
   2 min watcher install, finished 00:17:08 = 268 s) and was paused again at
@@ -452,9 +463,12 @@ for them), but the refresher itself is busy that long.
       one full catch-up pass. Live: startup log `next full safety scan in
       24h0m0s` (was 3m); field/metric 0 on both nodes; write → Tower 10.2 s,
       NAS-02 14.2 s, delete → 0.6 s / 3.3 s; 741/741, pending 0/0.
-- [ ] Product hygiene (gap 5): nested `testdata` conflict dirs, `.BvMUBI`
-      partial drift-unknown, conflict count includes dirs, compose memory
-      limit, `events.db-wal` watch.
+- [x] Product hygiene (gap 5), code parts: conflict count files-only + drift
+      include gate (`218b35c`, 0.1.263); unreadable-file hash failures are
+      logged (the `.BvMUBI` partial: permission denied — daemon uid 99, file
+      root:root 0600). Still open: delete the `.BvMUBI` partial (needs
+      approval), testdata conflict dirs cleanup, compose memory limit,
+      `events.db-wal` watch.
 - [ ] After a restart the 5 s refresher's pending rebuild (`Ix.ListAll`, 1.06M
       rows) and `JoinIdentical` still run for tens of seconds (no longer block
       a resume's pass start).
@@ -470,8 +484,12 @@ for them), but the refresher itself is busy that long.
       for ~55 s after an unpause/pause cycle at boot.
 
 ### Step 5: hygiene
-- [ ] Remove testdata conflict trees (both nodes), `.BvMUBI` partial (with approval).
-- [ ] Conflict count = files only; drift uses scanner exclusions.
+- [ ] Remove testdata conflict trees (both nodes), `.BvMUBI` partial (with approval;
+      root:root 0600, unreadable to the uid-99 daemon — needs root).
+- [x] Conflict count = files only; drift uses scanner exclusions
+      (`218b35c`, 0.1.263): conflict copies count `type IN (0,2)`; `CheckDrift`
+      applies the include gate (the scanner's other exclusion); unreadable
+      files are logged by the scanner instead of vanishing.
 - [ ] Memory limit in compose; watch the 396 MB `events.db-wal`.
 
 ---
