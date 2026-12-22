@@ -1809,11 +1809,14 @@ func (s *Service) FolderSync(id string) error {
 	if s.n.SyncRunning() {
 		return fmt.Errorf("%w: a sync is already running; retry when it finishes", ErrBusy)
 	}
-	// A folder whose first index pass is still queued or running cannot be
-	// synced now: its index is incomplete, and waiting for the pass would hold
-	// this request for as long as the share takes to hash. Busy is the honest
-	// answer, per folder — other folders keep syncing.
-	if s.n.ScanRunning(id) || s.n.FolderIndexing(id) {
+	// A folder whose first index pass the startup walk is still SERVING
+	// (queued or running) cannot be synced now: its index is incomplete, and
+	// waiting for the pass would hold this request for as long as the share
+	// takes to hash. Busy is the honest answer, per folder — other folders
+	// keep syncing. A first-pass mark nobody is serving (the startup walk
+	// skipped or cancelled the folder while it was paused) is NOT "in
+	// progress": the walk below runs that first pass and clears the mark.
+	if s.n.ScanRunning(id) || s.n.FirstPassServing(id) {
 		return fmt.Errorf("%w: scan already in progress for folder %q", ErrBusy, id)
 	}
 	if _, err := s.n.ScanFolder(id); err != nil {

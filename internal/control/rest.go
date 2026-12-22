@@ -656,7 +656,13 @@ func (s *Service) handleFolderRescan(w http.ResponseWriter, r *http.Request) {
 	// so answer 202 "already running" rather than an error the UI renders as a
 	// failure, and do not queue a duplicate walk. Per folder: other folders are
 	// unaffected.
-	if s.n.ScanRunning(id) || s.n.FolderIndexing(id) {
+	//
+	// Only a first pass the startup walk is actually SERVING counts as a pass
+	// in flight. A firstPassPending mark nobody serves (the walk skipped the
+	// folder because it was paused, or its pass was cancelled by a pause) must
+	// not answer "already running" forever: the rescan requested here IS the
+	// first pass that clears the mark.
+	if s.n.ScanRunning(id) || s.n.FirstPassServing(id) {
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"started": false, "already_running": true, "folder": id, "verify": body.Verify,
 			"note": "a scan is already running for this folder (its first index pass after a start) — progress is in /api/status scans[]; ask again when it finishes",

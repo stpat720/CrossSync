@@ -450,6 +450,20 @@ type Node struct {
 	watchArmed bool
 	watchers   map[string]*folderWatch
 	watchKick  func()
+
+	// firstPassServing holds the folders whose first pass since start the
+	// startup walk (ScanAllFirstPass) currently OWNS: dispatched and queued
+	// for a slot behind scanAllConcurrency, or walking. A folder still marked
+	// firstPassPending whose id is NOT in here owes its first pass with nobody
+	// serving it — the startup walk skipped it because it was paused at start,
+	// or its pass was CANCELLED when a pause landed mid-hash. That difference
+	// is load-bearing: a mark with no owner must not be refused as "already
+	// running" (a resume's rescan has to be able to run the pass that clears
+	// it), and the safety walk must not skip it on the mark alone or the
+	// folder stays unindexed, unadvertised and unsyncable for the life of the
+	// process. Leaf lock: never taken while another lock is held.
+	firstPassMu      std.Mutex
+	firstPassServing map[string]struct{}
 }
 
 // New creates a Node from configuration.
@@ -2309,6 +2323,40 @@ func (n *Node) FolderIndexing(id string) bool {
 	return ok && f.firstPassPending.Load()
 }
 
+// FirstPassServing reports whether the startup walk currently owns this
+// folder's first pass since start — dispatched and queued for a slot, or
+// walking. It is deliberately NOT the same question as FolderIndexing: a folder
+// that was paused when the startup walk ran, or whose first pass a pause
+// cancelled, keeps the firstPassPending mark while NOBODY is serving it, and in
+// that state a rescan (the resume's, an operator's) is the only thing that will
+// clear it. Lock-free apart from the small map.
+func (n *Node) FirstPassServing(id string) bool {
+	n.firstPassMu.Lock()
+	_, ok := n.firstPassServing[id]
+	n.firstPassMu.Unlock()
+	return ok
+}
+
+// markFirstPassServing records that the startup walk owns id's first pass.
+func (n *Node) markFirstPassServing(id string) {
+	n.firstPassMu.Lock()
+	if n.firstPassServing == nil {
+		n.firstPassServing = map[string]struct{}{}
+	}
+	n.firstPassServing[id] = struct{}{}
+	n.firstPassMu.Unlock()
+}
+
+// unmarkFirstPassServing releases the startup walk's claim on id. A pass that
+// completed has already cleared the mark in scanPassRemovals; a pass the folder
+// was paused out of leaves the mark SET, and the folder is then owed a first
+// pass with no owner — a resume's rescan or the safety walk takes it.
+func (n *Node) unmarkFirstPassServing(id string) {
+	n.firstPassMu.Lock()
+	delete(n.firstPassServing, id)
+	n.firstPassMu.Unlock()
+}
+
 // AbortScans cancels scans in progress, for shutdown only: it is never cleared
 // because the process is going away. A cancelled pass applies nothing, so the
 // index is left exactly as the last completed pass left it.
@@ -2455,12 +2503,21 @@ func (n *Node) RequestRescan(id string, verify bool) (queued bool, applied int, 
 	// A concurrent pass is a busy answer, not a queued request: nothing is
 	// remembered, so a caller that retries does not accumulate walks.
 	//
-	// The startup walk counts as a concurrent pass FOR THIS FOLDER only: every
-	// folder's first pass is queued at start, so a manual pass for one still
-	// waiting would hash the same tree twice on the same disk. Other folders are
-	// unaffected — an already-indexed folder can be rescanned and synced while a
-	// different folder is still being hashed.
-	if f.firstPassPending.Load() {
+	// The startup walk counts as a concurrent pass FOR THIS FOLDER only, and
+	// only while it is actually SERVING the folder (its first pass queued or
+	// walking): every folder's first pass is queued at start, so a manual pass
+	// for one that is still waiting would hash the same tree twice on the same
+	// disk. Other folders are unaffected — an already-indexed folder can be
+	// rescanned and synced while a different folder is still being hashed.
+	//
+	// A first-pass mark with nobody serving it is the opposite case: the
+	// startup walk skipped this folder because it was paused, or its pass was
+	// cancelled when a pause landed. The mark must NOT refuse this request —
+	// the request IS the first pass, and running it is what clears the mark
+	// and makes the folder advertiseable again (rung 123: a folder resumed
+	// after being paused at start answered "first index pass still running"
+	// forever, so it was never scanned, never advertised, never synced).
+	if n.FirstPassServing(id) {
 		return false, 0, fmt.Errorf("%w: this folder's first index pass since start is still running or queued", ErrScanBusy)
 	}
 	if n.ScanRunning(id) {
@@ -2559,6 +2616,22 @@ func (n *Node) SetFolderPaused(id string, paused bool) error {
 		return nil
 	}
 	n.Logf("folder %s: resumed", id)
+	// Resume also reinstalls the watcher. StartFolderWatchers SKIPS paused
+	// folders (a watcher on a paused share walks its whole tree to install
+	// watches nobody reads), so a folder that was paused when the daemon
+	// started has none — and without this a resumed folder's SMB changes wait
+	// for the safety walk (up to scan.full_max) while the doc claims "resuming
+	// installs it". Idempotent, a no-op before the registry is armed, and off
+	// this goroutine because installing watches walks the tree.
+	go func(id string) {
+		start := n.StartFolderWatcher
+		if folderWatcherStart != nil {
+			start = func(string) error { return folderWatcherStart(n, id) }
+		}
+		if err := start(id); err != nil {
+			n.Logf("watcher: %s: %v", id, err)
+		}
+	}(id)
 	// A rescan the operator asked for while the folder was paused runs now, in
 	// the background: exactly once (takePending clears it), and never inside
 	// this call — resume must return immediately too.
@@ -3366,21 +3439,49 @@ func (n *Node) scanAll(firstPass bool) error {
 	for _, id := range ids {
 		// Paused folders are skipped silently: their scans are stopped on
 		// purpose, so they must not produce an error (or a log line) per tick.
+		// A paused folder keeps its firstPassPending mark — skipped is not
+		// done — and the startup walk does NOT claim it here; on resume it is
+		// owed a first pass with no owner (see RequestRescan / the skip below).
 		if n.Paused(id) {
 			continue
 		}
-		// The startup walk owns a folder until its first pass ends, so a later
-		// ScanAll caller (a manual sync, the safety ticker) SKIPS it instead of
-		// queueing behind it: one slow share must not hold this caller — or the
-		// folders it was asked to walk — hostage for an hour.
-		if !firstPass && n.FolderIndexing(id) {
+		// The startup walk owns a folder's first pass only while it is
+		// ACTUALLY serving it (claimed just below, released when its
+		// ScanFolder returns). A later ScanAll caller (a manual sync, the
+		// safety ticker) therefore skips a folder whose first pass is queued or
+		// walking instead of queueing behind it: one slow share must not hold
+		// this caller — or the folders it was asked to walk — hostage for an
+		// hour.
+		//
+		// The MARK alone does not skip: a folder that was paused when the walk
+		// ran, or whose pass a pause cancelled, still shows firstPassPending
+		// with nobody serving it. Skipping it on the mark is what left it
+		// unindexed, unadvertised and unsyncable for the life of the process
+		// (rung 123). Walking it here is the catch-up, and that pass clears
+		// the mark like any other full pass.
+		if !firstPass && n.FirstPassServing(id) {
 			continue
+		}
+		pending := n.FolderIndexing(id)
+		if firstPass {
+			n.markFirstPassServing(id)
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(id string) {
+		go func(id string, firstPass bool) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			if firstPass {
+				defer n.unmarkFirstPassServing(id)
+				// Another pass (an operator's rescan, a resume's catch-up)
+				// may have completed this folder's first pass while it waited
+				// for a slot — then there is nothing left to walk. (A node
+				// that never armed the marks has nothing to complete: its
+				// startup walk is an ordinary full walk.)
+				if pending && !n.FolderIndexing(id) {
+					return
+				}
+			}
 			if _, err := n.ScanFolder(id); err != nil {
 				// A pause that landed mid-pass is the same deliberate stop: the
 				// pass applied nothing and the first pass after the resume
@@ -3393,7 +3494,7 @@ func (n *Node) scanAll(firstPass bool) error {
 				}
 				n.Logf("scan of folder %s failed: %v", id, err)
 			}
-		}(id)
+		}(id, firstPass)
 	}
 	wg.Wait()
 	return nil
