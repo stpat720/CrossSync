@@ -558,6 +558,15 @@ Not fixed yet — design work for the next phase.
       for the path (`Engine.PeerTombstoned`); mere absence still keeps it
       open. Test `TestUnsyncedEventAutoResolvesWhenThePeerTombstonesThePath`
       (fails pre-fix: 1 open, want 0).
+- [x] `JoinIdentical` no longer materialises the whole index: it used to append
+      every live entry to a `candidates` slice before comparing (1.06M
+      FileInfos with block hashes — another peer-view-sized heap). With the
+      view already resident the live heap doubled, Go sat at its soft limit in
+      GC for minutes and the round's session stalled: measured on Tower
+      2026-12-22 — RSS pinned at 6,144 MiB, `/api/status` unresponsive ~2 min,
+      the round aborted and `reconcileUnsynced` never ran. The decision now
+      happens inside the `ListAll` callback and only the rewritten entries are
+      kept (0.1.274).
 - [x] Memory budget, first steps (2026-12-22, 0.1.272): the daemon reads its
       cgroup memory limit at start (v2 `memory.max` / v1
       `memory.limit_in_bytes`) and sets Go's soft memory limit to 3/4 of it

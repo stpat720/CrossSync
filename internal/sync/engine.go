@@ -1129,21 +1129,22 @@ func (e *Engine) JoinIdentical() (int, error) {
 		return 0, nil
 	}
 
-	// Collect first: the index pool holds a single connection, so no query may
-	// run inside a List/ListAll callback.
-	var candidates []*index.FileInfo
-	if err := e.Ix.ListAll(func(fi *index.FileInfo) error {
-		if fi.Deleted || fi.Invalid || e.InFlight(fi.Name) {
+	// ONE streaming pass: the decision is made INSIDE the callback and only the
+	// entries that will be rewritten are kept. The old shape collected every
+	// live entry into a candidates slice first (1.06M FileInfos with their
+	// block hashes — another peer-view-sized heap on the Assets folder). With
+	// the peer view already in memory the live heap doubled, Go could not get
+	// under its soft limit and the planner spent minutes in GC: measured on
+	// Tower 2026-12-22 — RSS pinned at the 6 GiB soft limit, /api/status
+	// unresponsive ~2 min, and the round's session stalled and aborted, so
+	// JoinIdentical never finished. Statting inside the callback is the same
+	// work as before (it only happens for a MATCHED entry) and runs no index
+	// query — the single-connection rule the old collect-first note was about.
+	var joined []*index.FileInfo
+	if err := e.Ix.ListAll(func(local *index.FileInfo) error {
+		if local.Deleted || local.Invalid || e.InFlight(local.Name) {
 			return nil
 		}
-		candidates = append(candidates, fi)
-		return nil
-	}); err != nil {
-		return 0, err
-	}
-
-	var joined []*index.FileInfo
-	for _, local := range candidates {
 		merged := local.Version.Clone()
 		matched, blocked := false, false
 		for _, view := range e.peers {
@@ -1169,7 +1170,7 @@ func (e *Engine) JoinIdentical() (int, error) {
 			merged = merged.Merge(p.Version)
 		}
 		if blocked || !matched || merged.Compare(local.Version) == 0 {
-			continue
+			return nil
 		}
 		// A FILE entry is only trusted while it still describes the bytes on
 		// disk. If the scanner has not caught up, the change belongs to the
@@ -1180,7 +1181,7 @@ func (e *Engine) JoinIdentical() (int, error) {
 			if err != nil || st.IsDir() || st.Size() != local.Size ||
 				st.ModTime().Unix() != local.ModifiedS ||
 				int32(st.ModTime().Nanosecond()) != local.ModifiedNs {
-				continue
+				return nil
 			}
 		}
 		out := local.Clone()
@@ -1190,6 +1191,9 @@ func (e *Engine) JoinIdentical() (int, error) {
 		// in the same round instead of waiting for a full index send.
 		out.Sequence = 0
 		joined = append(joined, out)
+		return nil
+	}); err != nil {
+		return 0, err
 	}
 	if len(joined) == 0 {
 		return 0, nil
