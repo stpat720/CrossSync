@@ -854,15 +854,48 @@ func (ix *Index) ListPrefix(prefix string, fn func(*FileInfo) error) error {
 	return rows.Err()
 }
 
+// FileMeta is the small slice of a live row a full-walk "unchanged" check
+// needs: size, mtime and type. Deliberately NOT *FileInfo — the block list of
+// a large file is kilobytes and the whole-row snapshot reached 22.8 GB RSS on
+// the 1.06M-row Assets index (RowSnapshot below), which is why it was turned
+// off; this is ~140 MB there.
+type FileMeta struct {
+	Size       int64
+	ModifiedS  int64
+	ModifiedNs int32
+	Type       Type
+}
+
+// MetaSnapshot returns name → FileMeta for every LIVE row in one sequential
+// scan (four small columns, no block lists, no version JSON). A full walk asks
+// the index about every entry it meets; answered with one GetMany per
+// directory those queries were ~50% of the walk's CPU in the 0.1.253 live
+// profile (assets-walk-cpu-253). The walk's unchanged check needs only these
+// fields; anything else (the forceHash prevKey) falls back to Get.
+func (ix *Index) MetaSnapshot() (map[string]FileMeta, error) {
+	rows, err := ix.db.Query(`SELECT name,size,modified_s,modified_ns,type FROM files WHERE deleted=0`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make(map[string]FileMeta, 1<<16)
+	for rows.Next() {
+		var name string
+		var m FileMeta
+		if err := rows.Scan(&name, &m.Size, &m.ModifiedS, &m.ModifiedNs, &m.Type); err != nil {
+			return nil, err
+		}
+		out[name] = m
+	}
+	return out, rows.Err()
+}
+
 // RowsSnapshot returns every LIVE entry keyed by name: one sequential scan, then
 // map lookups for the rest of the pass.
 //
-// The walk asks the index about every entry it meets. As a query per entry that is
-// 1.17M SQLite round trips, and it is why the scanner manages 1,782 entries/s while
-// `find` — doing the same lstat per entry, no index — manages 7,367 on the same
-// share. The snapshot turns those queries into map hits and keeps the per-entry stat,
-// so accuracy does not change: a file whose contents were rewritten is still caught
-// by its mtime, because it is still statted.
+// Superseded for the walk by MetaSnapshot: this carries every block list and
+// hit 22.8 GB RSS on the live 1.06M-row index. Kept for callers that need the
+// whole row.
 func (ix *Index) RowsSnapshot() (map[string]*FileInfo, error) {
 	rows, err := ix.db.Query(`SELECT name,size,modified_s,modified_ns,mode,type,deleted,invalid,version,sequence,block_size,blocks FROM files WHERE deleted=0`)
 	if err != nil {

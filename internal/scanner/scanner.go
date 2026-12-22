@@ -344,11 +344,14 @@ func New(root string, ix *index.Index, ig *ignore.Matcher) *Scanner {
 		root: root, ix: ix, ignore: ig, workers: runtime.NumCPU(),
 		walkWorkers:     defaultWalkWorkers(),
 		prefetchLookups: true,
-		// OFF: the row snapshot holds every index row in memory for the pass, and on
-		// the live folder (1.17M rows) the daemon's RSS reached 22.8 GB of 31.9 GB with
-		// no container limit. It also measured as no gain (1,782 -> 1,853 entries/s).
-		// Not worth a byte of RSS until the walk is profiled and the real cost fixed.
-		snapshotLookups: false,
+		// ON since the lean snapshot (index.MetaSnapshot: name/size/mtime/type,
+		// no block lists). The old full-row snapshot reached 22.8 GB RSS on the
+		// 1.17M-row folder and gained nothing while the full-path lstat was the
+		// bottleneck; after walkfd (dirfd fstatat) the per-directory GetMany was
+		// ~50% of the walk's CPU in the live profile, and the lean snapshot is
+		// ~140 MB there. Only full walks use it; scoped passes stay on the
+		// prefetcher.
+		snapshotLookups: true,
 		settleScans:     2, settleSeconds: 10, deletionScans: 2,
 		crossScopePair: true,
 		nowFn:          func() int64 { return time.Now().Unix() },
@@ -896,18 +899,25 @@ func (s *Scanner) LastStages() Stages {
 
 func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sink func([]Change) error, removed map[string]bool) ([]Change, error) {
 	t0 := time.Now()
+	// Verified scan: re-hash everything for this one pass. `forced` comes from
+	// the caller (ScanForceWithProgress) so a concurrent scoped pass cannot
+	// consume the flag; the stored one-shot is the SetForceHash test/CLI form.
+	forceHash := forced || s.forceHash.Swap(false)
 	var walkMu sync.Mutex
 	lookup := func(name string) (*index.FileInfo, bool, error) { return s.ix.Get(name) }
 	if s.snapshotLookups && len(scope) == 0 {
-		// A full walk is one pass over the whole index, so the snapshot is paid for
-		// once and every lookup after it is a map hit. A scoped pass touches a few
-		// paths and builds nothing.
-		if snap, serr := s.ix.RowsSnapshot(); serr == nil {
+		// A full walk is one pass over the whole index: one lean meta snapshot
+		// (name/size/mtime/type — NOT the whole row, see index.FileMeta) makes
+		// every lookup below a map hit. A scoped pass touches a few paths and
+		// builds nothing. A name not in the snapshot (created since the
+		// snapshot) or a verified pass (which needs the block list for prevKey)
+		// goes to the index.
+		if snap, serr := s.ix.MetaSnapshot(); serr == nil {
 			lookup = func(name string) (*index.FileInfo, bool, error) {
-				if fi, ok := snap[name]; ok {
-					return fi, true, nil
+				if m, ok := snap[name]; ok && !forceHash {
+					return &index.FileInfo{Name: name, Size: m.Size, ModifiedS: m.ModifiedS, ModifiedNs: m.ModifiedNs, Type: m.Type}, true, nil
 				}
-				return s.ix.Get(name) // created since the snapshot
+				return s.ix.Get(name)
 			}
 		}
 	}
@@ -941,10 +951,6 @@ func (s *Scanner) scanScoped(fn func(Progress), scope []string, forced bool, sin
 	var inFlight []InFlight
 	now := s.now()
 	gateOn := s.gateOn()
-	// Verified scan: re-hash everything for this one pass. `forced` comes from
-	// the caller (ScanForceWithProgress) so a concurrent scoped pass cannot
-	// consume the flag; the stored one-shot is the SetForceHash test/CLI form.
-	forceHash := forced || s.forceHash.Swap(false)
 
 	// Out-of-gate rename detection (only with an include gate): a rename that
 	// moved an in-scope file to a path the gate excludes looks exactly like a

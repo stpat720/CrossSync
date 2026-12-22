@@ -81,3 +81,48 @@ func TestChildrenSnapshotScale(t *testing.T) {
 		t.Fatalf("%d directories, want %d", len(snap), dirs)
 	}
 }
+
+// TestMetaSnapshotMatchesRows: the lean meta snapshot (name/size/mtime/type, no
+// block lists) must answer exactly what Get answers for every live row, skip
+// tombstones, and not carry any block data — the walk's unchanged check reads
+// only these fields and falls back to Get for the rest.
+func TestMetaSnapshotMatchesRows(t *testing.T) {
+	ix, err := Open(filepath.Join(t.TempDir(), "f.db"), "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ix.Close() }()
+	files := []*FileInfo{
+		{Name: "a.bin", Type: TypeFile, Size: 11, ModifiedS: 1700000000, ModifiedNs: 5, BlockSize: 64, Blocks: [][]byte{{1, 2, 3}}},
+		{Name: "d", Type: TypeDirectory},
+		{Name: "d/b.bin", Type: TypeFile, Size: 22, ModifiedS: 1700000123, ModifiedNs: 7},
+		{Name: "link", Type: TypeSymlink},
+	}
+	for _, fi := range files {
+		if err := ix.Put(fi); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ix.Put(&FileInfo{Name: "d/gone.bin", Type: TypeFile, Deleted: true}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := ix.MetaSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap) != len(files) {
+		t.Fatalf("snapshot has %d entries, want %d (tombstones must not be in it)", len(snap), len(files))
+	}
+	for _, fi := range files {
+		m, ok := snap[fi.Name]
+		if !ok {
+			t.Fatalf("%s missing from the meta snapshot", fi.Name)
+		}
+		if m.Size != fi.Size || m.ModifiedS != fi.ModifiedS || m.ModifiedNs != fi.ModifiedNs || m.Type != fi.Type {
+			t.Fatalf("%s: meta %+v does not match the row %+v", fi.Name, m, fi)
+		}
+	}
+	if _, ok := snap["d/gone.bin"]; ok {
+		t.Fatal("a tombstone made it into the meta snapshot")
+	}
+}
