@@ -17,7 +17,7 @@ files with a sync delay they don't notice — a save on one node appears on the 
 | A | An SMB write on node A is reported by `internal/watcher` in the same second | **verified** |
 | B | An SMB write is indexed on node A in ≤ ~15 s without any full walk | **verified** (11–13 s) |
 | C | An SMB delete is indexed (removed) on node A in ≤ ~15 s without a walk | **verified** (removal event + one-pass confirmation, 21 s) |
-| D | An indexed change is offered to the peer and arrives on node B within seconds | **blocked** (rung 123, §6) |
+| D | An indexed change is offered to the peer and arrives on node B within seconds | **verified** (12.1 s Tower→NAS-02; delete 10.5 s; §6) |
 | E | A full scan is a scheduled backstop (e.g. daily), not a near-continuous loop | not started |
 | F | A full scan's CPU cost is fixed (profiled), not ~440 µs/entry | not started (profiler shipped) |
 | G | Startup has no blind window: writes during restart/first pass are still indexed | partial (ordering fixed; §7) |
@@ -134,6 +134,9 @@ Detection was instant, but promotion never happened until the next event or the 
 | `2b7fc2a` | — | Revert of the first skip-paused attempt (broke `TestSeparateFoldersSyncConcurrently`). |
 | `1d691ed` | — | Reverted skip-paused attempt. |
 | `bd6802d` | — | Status doc (short form). |
+| `1a8fb19` | 0.1.243 | `cmd/watchprobe` — standalone watcher probe (rung 1) + detailed status doc. |
+| `16ced62` | 0.1.244 | **Owed first pass is not "busy"** — `Node.FirstPassServing` gates `RequestRescan`/`FolderSync`/rescan endpoint; `scanAll(false)` skips only folders actually served; resume reinstalls the watcher (§6). |
+| `247ebe3` | next | **Serve handle idle sweep** — `serveHandleCache.sweep` from the 5 s refresher (idle handle kept a deleted inode / `.fuse_hidden` in the share). |
 
 Supporting work already deployed (same arc): watcher `Change{Path,Removed}` with
 one-pass delete confirmation (15+ min → 21 s); `Stats()` cache (0.1.200); walk worker
@@ -163,38 +166,62 @@ Measurement corrections worth remembering:
 
 ---
 
-## 6. Where it is blocked — Rung 123 (index → peer)
+## 6. Rung 123 (index → peer) — root cause and fix
 
-**Symptom.** Tower indexes `r123.txt` in 14 s; NAS-02 never receives it (741 stays 741
-after 3+ min).
+**Symptom (0.1.240).** Tower indexed `r123.txt` in 14 s; NAS-02 never received it
+(741 stayed 741 after 3+ min). Tower: `files 742 pending_up 0 syncs 0`, peer
+`known_folders None`; NAS-02: `startup_scanning true`, its TestSync scan record
+`started=0` (the first pass never ran), Tower's peer `known_folders
+['7szmpg7h6xzloozo']`. `POST /api/sync` → `{"synced":true}`, nothing changed.
 
-**Evidence (both 0.1.240, TestSync shared & unpaused both, both connected):**
+**Root cause.** `firstPassPending` is a publication gate: `advertisedFolders`
+skips the folder while it is set, and it is cleared only by a full pass that
+completes uncancelled. NAS-02's TestSync was **paused when the daemon started**,
+so `ScanAllFirstPass` skipped it (and a pause landing mid-pass cancels it — the
+Assets scan record on the same node shows `phase: cancelled`). Nothing ever
+cleared the mark afterwards:
+
+- `RequestRescan` (what the resume handler calls) refused with
+  `ErrScanBusy: this folder's first index pass since start is still running or
+  queued` for as long as the mark was set — forever;
+- `scanAll` (the safety walk) skipped any folder with the mark;
+- resuming installed no watcher either (`StartFolderWatchers` skips paused
+  folders, and nothing re-added it).
+
+So the folder was never indexed, never advertised, never synced until the next
+restart — and the same thing happens to a folder a pause cancels mid-pass.
+
+**Fix (0.1.244, `16ced62`).** `Node.FirstPassServing(id)` — the set the startup
+walk claims when it dispatches a folder and releases when its `ScanFolder`
+returns — is now the "is a pass already running" answer:
+
+- `RequestRescan`, `FolderSync` and the rescan endpoint gate on it, so a
+  resume's (or an operator's) rescan can run the owed first pass and clear the
+  mark;
+- `scanAll(false)` skips only folders actually being served, so an owed mark
+  with no owner is adopted and cleared by the safety walk;
+- `SetFolderPaused(id, false)` reinstalls the folder's watcher.
+
+Tests (`internal/node/first_pass_owed_test.go`) fail on the pre-fix code with
+the live error strings.
+
+**Verified live on 0.1.244 (both nodes, TestSync):** both `startup_scanning
+false`, `shared_peers 1`, `known_folders ['7szmpg7h6xzloozo']` both ways, and
+the leftover `r123.txt` arrived on NAS-02 (742 on both, was 742/741). Then:
 
 ```
-Tower:  files 742  pending_up 0  pending_files 0  syncs 0
-        peers: NAS-02 connected last_sync recent  known_folders None (after restart;
-               before restart: ['fisy2beztgmyyeb9'] only)
-NAS-02: files 741  peers: Tower connected known_folders ['7szmpg7h6xzloozo']
-POST /api/sync → {"synced":true}  and nothing changes
-Logs (15 min): no "sync with peer", no "already syncing", only safety-scan lines
+20:29:xx  Tower SMB write r123fix-1797903073.txt (29 B)
+ +12.1 s  NAS-02 index holds r123fix-…txt, size 29   (743 on both)
+delete both files via SMB
+ +10.5 s  NAS-02 index dropped both (pending_deletions 2→0); final 741/741
 ```
 
-Ruled out: connectivity, config (`peers: [4227687894425264044]` = NAS-02), paused state,
-`PUT /api/folders/{id}/peers` success, restart (peer view became `known_folders None`).
-
-**Leading hypothesis.** `advertisedFolders(peerID)` (`internal/node/session.go:340`)
-requires `f.Cfg.AllowsPeer(peerID) && !f.Paused() && !f.firstPassPending.Load()`.
-If `firstPassPending` stays true for TestSync after the restart walk, no folder is
-advertised → `syncCandidates` empty → `SyncWithPeer` only probes → no session →
-NAS-02's folder list is never learned → `known_folders None`, `syncs 0`. Manual
-`/api/sync` hits the same gate.
-
-Next: confirm `firstPassPending` for TestSync after restart (status field
-`pending_first_pass` was absent), find the path that clears it (`node.go:2925`, the
-batch-pass commit path), fix why it does not fire for a small folder.
-
-Secondary: `syncCandidates` non-empty but `SyncWithPeer` skips because the folder has
-never synced with this peer (stale peer view).
+**Also found while verifying:** after the delete the Tower daemon still held an
+fd to the deleted file (`/proc/<pid>/fd → r123fix-…txt (deleted)`) and shfs
+showed it as `.fuse_hidden007e83e800000012` in the share root. Cause: the serve
+handle cache swept idle handles only when a *new* handle was opened, so an idle
+pair kept the last served files open indefinitely. Fixed in `247ebe3`
+(`serveHandleCache.sweep` from the 5 s refresher; `TestServeHandleCacheSweepsIdleHandles`).
 
 ---
 
@@ -238,26 +265,32 @@ index writes + apply + contention).
 
 ## 9. Current machine state (end of 2026-12-21)
 
-- **Tower** `192.168.18.36:55556`: 0.1.240, container running, 8 GiB cap
-  (`docker update`; host lacks swap limit support). TestSync active 742 files (incl.
-  leftover `r123.txt`), Assets paused (1,061,322).
-- **NAS-02** `100.87.122.41:55556`: 0.1.240, TestSync active 741, Assets paused. Never
-  SSH into NAS-02 without explicit permission.
-- Both connected. Last red CI run was `1d691ed` (reverted `2b7fc2a`); `main` green at
-  `e2daaf4`.
+- **Tower** `192.168.18.36:55556`: 0.1.244, container running, 8 GiB cap
+  (`docker update`; host lacks swap limit support). TestSync active 741 files
+  (r123.txt and the r123fix test file removed), Assets paused (1,061,322).
+- **NAS-02** `100.87.122.41:55556`: 0.1.244, TestSync active 741 (was stuck at
+  741 with `startup_scanning=true` before 0.1.244; both nodes now advertise
+  TestSync to each other), Assets paused. Never SSH into NAS-02 without explicit
+  permission.
+- Both connected, TestSync shared both ways, pending 0/0. Last red CI run was
+  `1d691ed` (reverted `2b7fc2a`); `16ced62` was green at 20:28 (Test, Vet, Race,
+  Lint, Build, Publish) and deployed to both nodes at 20:30.
 - Nothing running in the agent shell.
 
 ---
 
 ## 10. Roadmap — next steps in order
 
-### Step 1 (current): unblock rung 123
-- [ ] Determine why no TestSync session opens after restart (`firstPassPending` stuck?
-      `advertisedFolders` empty? `syncCandidates` empty?).
-- [ ] Fix; test that a folder whose first pass completed is advertised to a
-      newly-configured peer.
-- [ ] Re-run: SMB write on Tower → poll NAS-02 until files 742 → record seconds.
-- [ ] Remove `r123.txt` after.
+### Step 1 — unblock rung 123: DONE (0.1.244, verified live — §6)
+- [x] Determine why no TestSync session opens after restart (`firstPassPending`
+      stuck because the folder was paused at start/resume; `RequestRescan`
+      refused a mark nobody was serving).
+- [x] Fix; tests that a folder whose first pass was skipped or cancelled is
+      resumed, walked, cleared and advertised (`first_pass_owed_test.go`).
+- [x] Re-run: SMB write on Tower → NAS-02 index holds it in **12.1 s**
+      (29-byte file `r123fix-…`); delete → both dropped in **10.5 s**; 741/741.
+- [x] Removed `r123.txt` and the test file. (Also fixed the serve-handle leak
+      that left the deleted file open as `.fuse_hidden…`.)
 
 ### Step 2: rung 1234 (full loop)
 - [ ] Write on Tower → NAS-02 → edit on NAS-02 → Tower.
