@@ -293,51 +293,11 @@ func cmdServe(args []string) error {
 	defer func() { _ = bs.Close() }()
 	svc := bs.Svc
 
-	// Arm each folder's "first pass outstanding" mark, then run the first pass
-	// in the background. The mark is PER FOLDER and cleared by that folder's own
-	// pass, so a small folder is advertised and synced while a huge one is still
-	// hashing — one folder never delays another's scan, state or sync. While a
-	// folder is marked, it is not advertised to peers (a partial index must never
-	// be published) and /api/status reports startup_scanning.
-	n.SetStartupScanning(true)
-	// Watchers FIRST, before the first pass: installing watches walks the tree
-	// (108k dirs on Assets took ~2 min), and anything written during that walk is
-	// reported by nobody. Measured on TestSync: a file written 100 s into the
-	// restart was never indexed because the watcher was still installing and the
-	// first pass had already gone past its directory. With this order, changes
-	// during watch installation are caught by the first pass that follows, and
-	// changes during that pass are caught by the watches.
-	walkDone := make(chan time.Duration, 1)
-
 	// Change-driven sync: a change that just became syncable should not wait for
 	// the next interval tick. Coalesced, because a burst of writes needs one
 	// follow-up round, not one per file.
 	kick := newSyncKicker(func() { n.ConnMgr.SyncAll() })
-
-	// Filesystem watcher: trigger scans promptly on changes. The periodic
-	// tick remains the safety net for missed events. Watchers are an
-	// optimization — if one cannot start, the daemon still works.
-	//
-	// The registry lives on the Node (see internal/node/watchers.go) so a folder
-	// added at runtime gets the same watcher the boot path does, and one removed
-	// at runtime loses it. Started per folder BEFORE the first pass finishes, on
-	// purpose: a path scan only needs THAT folder's lock, so it queues behind
-	// that folder's own walk (and re-observes anything written while the first
-	// hash was running) instead of waiting for the whole startup walk — and a
-	// slow folder's watcher never delays another folder's.
-	//
-	// The kick is injected: a change that just became syncable should not wait
-	// for the next interval tick, and a burst of writes needs one follow-up round
-	// rather than one per file.
-	n.SetWatcherKick(kick.Kick)
-	n.StartFolderWatchers()
-	go func() {
-		start := time.Now()
-		if err := n.ScanAllFirstPass(); err != nil {
-			n.Logf("startup scan: %v", err)
-		}
-		walkDone <- time.Since(start)
-	}()
+	walkDone := startWatchersAndFirstPass(n, kick)
 
 	// Cached pending counters for the control plane (files/bytes still to pull
 	// and to push). Refreshed here instead of on every /api/status request,
@@ -475,6 +435,58 @@ func cmdServe(args []string) error {
 		}
 	}
 }
+
+// startWatchersAndFirstPass is the daemon's boot order, in one place so a test
+// can pin it: arm each folder's "first pass outstanding" mark, install the
+// watchers, and only THEN launch the first index pass in the background.
+//
+// Watchers FIRST, before the first pass: installing watches walks the tree
+// (108k dirs on Assets took ~2 min), and anything written during that walk is
+// reported by nobody. Measured on TestSync: a file written 100 s into the
+// restart was never indexed because the watcher was still installing and the
+// first pass had already gone past its directory. With this order, changes
+// during watch installation are caught by the first pass that follows, and
+// changes during that pass are caught by the watches.
+//
+// The mark is PER FOLDER and cleared by that folder's own pass, so a small
+// folder is advertised and synced while a huge one is still hashing — one
+// folder never delays another's scan, state or sync. While a folder is marked,
+// it is not advertised to peers (a partial index must never be published) and
+// /api/status reports startup_scanning.
+//
+// The registry lives on the Node (see internal/node/watchers.go) so a folder
+// added at runtime gets the same watcher the boot path does, and one removed
+// at runtime loses it. Started per folder BEFORE the first pass finishes, on
+// purpose: a path scan only needs THAT folder's lock, so it queues behind
+// that folder's own walk (and re-observes anything written while the first
+// hash was running) instead of waiting for the whole startup walk — and a
+// slow folder's watcher never delays another folder's.
+//
+// The kick is injected: a change that just became syncable should not wait
+// for the next interval tick, and a burst of writes needs one follow-up round
+// rather than one per file.
+func startWatchersAndFirstPass(n *node.Node, kick *syncKicker) <-chan time.Duration {
+	n.SetStartupScanning(true)
+	n.SetWatcherKick(kick.Kick)
+	n.StartFolderWatchers()
+	if bootOrderHook != nil {
+		bootOrderHook(n)
+	}
+	walkDone := make(chan time.Duration, 1)
+	go func() {
+		start := time.Now()
+		if err := n.ScanAllFirstPass(); err != nil {
+			n.Logf("startup scan: %v", err)
+		}
+		walkDone <- time.Since(start)
+	}()
+	return walkDone
+}
+
+// bootOrderHook is a test seam, called once the watchers are installed and
+// before the first pass is launched: a test asserts that the folder is already
+// watched when the walk starts. Nil in the daemon.
+var bootOrderHook func(*node.Node)
 
 func cmdMCP(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
