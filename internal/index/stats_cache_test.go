@@ -64,3 +64,52 @@ func TestStatsCacheInvalidatesOnWrite(t *testing.T) {
 		t.Fatalf("tombstone not reflected: files=%d tombstones=%d", st4.Files, st4.Tombstones)
 	}
 }
+
+// TestStatsCacheHoldsForAReopenedIndexWithNoWrites: the guard used to be
+// `statsWrites != 0`, and an index reopened with no writes since has
+// writes == 0 — which it read as "never computed". So every call recomputed
+// the whole-table aggregate: 35 s per call on the live 1.06M-row Assets
+// index (modernc SQLite, array-backed), on the 5 s status refresher forever,
+// and again on a first pass's way to startScan — a resumed folder's pass
+// began 35-39 s after unpause. A reopened index must hit the cache it filled.
+func TestStatsCacheHoldsForAReopenedIndexWithNoWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data.db")
+	ix, err := Open(path, "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ix.Put(&FileInfo{Name: "a.bin", Size: 10, Type: TypeFile}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ix.Stats("sync-conflict"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ix.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ix2, err := Open(path, "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ix2.Close() }()
+	st, err := ix2.Stats("sync-conflict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Files != 1 || st.Size != 10 {
+		t.Fatalf("reopened index: files=%d size=%d, want 1/10", st.Files, st.Size)
+	}
+	// Change the row behind the index API's back (the writes counter does not
+	// move): a cache hit serves the computed figure; a recompute would see 999.
+	if _, err := ix2.db.Exec(`UPDATE files SET size = 999 WHERE name = 'a.bin'`); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := ix2.Stats("sync-conflict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.Size != 10 {
+		t.Fatalf("Stats recomputed although nothing was written through the index: size %d, want the cached 10", st2.Size)
+	}
+}

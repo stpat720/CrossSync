@@ -370,11 +370,19 @@ type Stats struct {
 func (ix *Index) Stats(conflictSubstr string) (Stats, error) {
 	// Serve from cache while nothing has been written since the last
 	// computation. The figure only changes when the files table does, and the
-	// status poller asks every few seconds: measured, an uncached call is 2.9 s
-	// of table scan on a 1.17M-row index, i.e. a permanent background tax for a
-	// number that had not moved.
+	// status poller asks every few seconds: measured, an uncached call is
+	// ~2.9 s of table scan on a 1.17M-row index, i.e. a permanent background
+	// tax for a number that had not moved.
+	//
+	// statsAt, not statsWrites, tells "computed": an index reopened with no
+	// writes since has writes == 0, which the old `statsWrites != 0` guard
+	// read as "never computed" — so EVERY call recomputed. Measured live on
+	// Tower (1.06M rows, modernc SQLite on the array): the 5 s status
+	// refresher sat in this aggregate for ~35 s per call, indefinitely, and a
+	// first pass starting called it again on its way to startScan — the
+	// resumed folder's first pass began 35-39 s after the operator unpaused it.
 	ix.statsMu.Lock()
-	if ix.statsWrites != 0 && ix.statsWrites == ix.writes.Load() && time.Since(ix.statsAt) < statsCacheTTL {
+	if !ix.statsAt.IsZero() && ix.statsWrites == ix.writes.Load() && time.Since(ix.statsAt) < statsCacheTTL {
 		st := ix.statsCache
 		ix.statsMu.Unlock()
 		return st, nil
