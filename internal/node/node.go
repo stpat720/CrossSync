@@ -1878,6 +1878,16 @@ func (n *Node) RunMaintenance() (int, error) {
 		// The scan reconciles the index and the disk, so they should never
 		// disagree; this is the check that says so out loud, and it is the
 		// only place that notices a disagreement that a scan cannot fix.
+		//
+		// A PAUSED folder is skipped: it is not scanned, advertised or synced
+		// by design, so its index stops tracking the disk and a drift report
+		// there would only describe the staleness the operator asked for —
+		// after walking the whole tree under f.mu (measured live: the boot
+		// maintenance walk of the paused 1.06M-entry Assets folder held the
+		// folder lock ~35 s and delayed a resume's first pass by that much).
+		if f.Paused() {
+			continue
+		}
 		if rep, derr := n.CheckDrift(id); derr != nil {
 			n.Logf("folder %s: drift check: %v", id, derr)
 		} else {
