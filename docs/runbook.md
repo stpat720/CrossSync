@@ -48,9 +48,12 @@ it). If it persists, the peer is genuinely unreachable — see above.
 
 Check, in this order:
 
-1. `· as of …` under the file count. Changes made by another machine over SMB only
-   reach the index when a walk runs (`scan.full_interval`, default 3m, up to
-   `scan.full_max`, default 15m). A recent walk means the count is current.
+1. `· as of …` under the file count. Changes made by another machine over SMB are
+   picked up by the folder watcher in seconds; the periodic full walk is a daily
+   backstop only (`scan.full_interval` / `scan.full_max`, default 24h each). A
+   non-zero `watcher_missed` (watch events dropped — fsnotify overflow or a full
+   batch channel) means a full catch-up pass was triggered. A recent walk means
+   the count is current.
 2. `awaiting sync` on Pending: no current exchange (or one in flight), so the
    counters are withheld. An old `· as of …` beside a number is not a failure —
    the next round refreshes it; only a number with no age is a claim of currency.

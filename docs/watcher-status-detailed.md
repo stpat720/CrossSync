@@ -18,13 +18,13 @@ files with a sync delay they don't notice — a save on one node appears on the 
 | B | An SMB write is indexed on node A in ≤ ~15 s without any full walk | **verified** (11–13 s) |
 | C | An SMB delete is indexed (removed) on node A in ≤ ~15 s without a walk | **verified** (removal event + one-pass confirmation, 21 s) |
 | D | An indexed change is offered to the peer and arrives on node B within seconds | **verified** — full loop both ways: fresh save 12.7 s, old-mtime file 2.0 s, NAS-02→Tower edit 1.3 s (§3 rung 1234, §6) |
-| E | A full scan is a scheduled backstop (e.g. daily), not a near-continuous loop | not started |
+| E | A full scan is a scheduled backstop (e.g. daily), not a near-continuous loop | **done** (0.1.261) — `scan.full_interval`/`full_max` default 24h; lost watch events (`watcher_missed`) trigger a catch-up pass |
 | F | A full scan's CPU cost is fixed (profiled), not ~440 µs/entry | **fixed** (0.1.253–0.1.254) — live walk 1,493 → **7,186 entries/s**; whole 1.06M-entry pass 275 s (§8) |
 | G | Startup has no blind window: writes during restart/first pass are still indexed | **verified** — boot order pinned by test; live `/api/restart` write indexed 0.8 s after daemon start, peer +0.1 s (§7) |
 
-Criteria D, F and G are now verified live (rungs 123, 1234, the startup window
-and the walk profile); E is still queued, and C carried a single unreproduced
-outlier (§3 rung 1234).
+Criteria D, E, F and G are now verified live (rungs 123, 1234, the startup
+window, the walk profile and the daily-backstop cadence); C carried a single
+unreproduced outlier (§3 rung 1234).
 
 ---
 
@@ -180,6 +180,7 @@ the 60 s idle TTL has closed the handle (testing tool only).
 | `d12f98f` | 0.1.256 | **`Stats()` cache hits on a reopened index** — the guard `statsWrites != 0` read a fresh/reopened index (writes 0) as "never computed": every call recomputed the 1.06M-row aggregate (~35 s live), on the 5 s refresher forever and again at a first pass's start. Now keyed on `statsAt`. |
 | `f97b582` | 0.1.257 | **Covering index for `Stats`** (schema 3): `files_stats(deleted, type, size, name)`, `INDEXED BY`; the aggregate no longer scans the table (every row carries the `blocks` blob). Local 200k rows: 245 → 97 ms. |
 | `f17513b` | 0.1.259 | **Boot stale-temp sweep no longer blocks scans** — `CleanupStaleTemps` skips paused folders, reads `f.Stager` under `RLock` and runs the whole-tree sweep unlocked (it held `f.mu.Lock` for the walk: 37–52 s resume delay after a restart); `CleanupOrphans` walks with `walkfd`. Tests `TestCleanupStaleTempsSkipsPausedFolders`, `TestCleanupStaleTempsDoesNotHoldTheFolderLock`. |
+| `9acfedb` | 0.1.261 | **Full walk is a daily backstop; lost watch events counted and caught up** — `scan.full_interval`/`full_max` defaults 3m/15m → 24h/24h; watcher counts fsnotify overflow (1) and dropped batches (paths) into `watcher_missed` (`/api/status` field + `crosssync_folder_watcher_missed_total` metric) and signals `Lost()`; the folder consumer runs one full catch-up pass. Tests `TestWatcherCountsDroppedBatch`, `TestWatcherCountsOverflow`, `TestLostWatchEventTriggersAFullCatchUpPass`. |
 
 Supporting work already deployed (same arc): watcher `Change{Path,Removed}` with
 one-pass delete confirmation (15+ min → 21 s); `Stats()` cache (0.1.200); walk worker
@@ -290,10 +291,15 @@ pair kept the last served files open indefinitely. Fixed in `247ebe3`
    42 s in between is the restart itself, dominated by opening the 1M-row
    Assets index). The startup walk's applied change now kicks a sync round
    (`bab7df4`, 0.1.251) — before that the peer waited 10.9 s for the tick.
-3. **Walk CPU cost** ~440 µs/entry in our process. Profiler endpoint exists; a profile
-   has never been captured.
-4. **Full-scan cadence** duration-driven (~50% duty on 1.17M entries). Should be a
-   scheduled backstop (e.g. daily 03:00) once the watcher is primary.
+3. ~~**Walk CPU cost** ~440 µs/entry in our process. Profiler endpoint exists; a profile
+   has never been captured.~~ **Fixed (0.1.253–0.1.254):** walk 1,493 → 7,186 entries/s
+   live, pass 275 s (§8).
+4. ~~**Full-scan cadence** duration-driven (~50% duty on 1.17M entries). Should be a
+   scheduled backstop (e.g. daily 03:00) once the watcher is primary.~~ **Fixed
+   (0.1.261):** `scan.full_interval` / `scan.full_max` default 24h (was 3m/15m);
+   lost watch events are counted (`watcher_missed`, metric
+   `crosssync_folder_watcher_missed_total`) and trigger a full catch-up pass
+   (fsnotify overflow = 1, dropped batch = its path count).
 5. **Prod hygiene:** nested `testdata.sync-conflict-…` dirs (path too long → pending
    forever); `.BvMUBI` partial counts drift-unknown (drift/scanner exclusions differ);
    conflict count includes dirs; `events.db-wal` 396 MB; memory cap only via
@@ -373,17 +379,22 @@ for them), but the refresher itself is busy that long.
 
 ## 9. Current machine state (end of 2026-12-21)
 
-- **Tower** `192.168.18.36:55556`: **0.1.259**, container running, 8 GiB cap
+- **Tower** `192.168.18.36:55556`: **0.1.261**, container running, 8 GiB cap
   (`docker update`; host lacks swap limit support). TestSync 741 files, pending
   0/0, shared_peers 1; Assets **paused** (1,061,390 files; index schema 3).
-- **NAS-02** `100.87.122.41:55556`: **0.1.259**, TestSync 741, pending 0/0,
+- **NAS-02** `100.87.122.41:55556`: **0.1.261**, TestSync 741, pending 0/0,
   shared_peers 1; Assets paused (1,061,322). Never SSH into NAS-02 without
   explicit permission.
 - Both connected, TestSync shared both ways. CI green for
   `560c5ac` (0.1.253), `777d85e` (0.1.254), `92e5754` (0.1.255),
-  `d12f98f` (0.1.256), `f97b582` (0.1.257), `f17513b` (0.1.259) — runs
-  50970683395, 50972039911, 50973133480, 50974976515, 50978075434. Both nodes
-  self-updated to 0.1.259.
+  `d12f98f` (0.1.256), `f97b582` (0.1.257), `f17513b` (0.1.259),
+  `9acfedb` (0.1.261) — runs 50970683395, 50972039911, 50973133480,
+  50974976515, 50978075434, 51048094523. 0.1.260 was the docs-only build of
+  `9a88a4d`; both nodes were updated 0.1.259 → 0.1.261 via `/api/update/apply`
+  at 06:42–06:43.
+- Startup log on 0.1.261: `startup scan finished in 261ms; next full safety
+  scan in 24h0m0s`; `watcher_missed` 0 and the metric present on both nodes
+  (0.1.261 restarted at 06:42 UTC / 00:42 local).
 - Note (00:04–00:17): the UI/a caller resumed Assets on Tower right after the
   0.1.258 restart; it ran one full pass on 0.1.259 (started 00:12:40 after a
   2 min watcher install, finished 00:17:08 = 268 s) and was paused again at
@@ -434,8 +445,19 @@ for them), but the refresher itself is busy that long.
 - [x] Fix per-entry CPU (target ~7,000 entries/s): `walkfd` (0.1.253) →
       3,020/s live; lean `MetaSnapshot` (0.1.254) → **7,186/s live**; whole
       1.06M-entry pass **275 s** (was ≥ 13 min walk alone).
-- [ ] Full scan becomes scheduled backstop; instrument missed-event count.
-      (Criterion E — not started.)
+- [x] Full scan becomes scheduled backstop; instrument missed-event count —
+      `9acfedb` (0.1.261): `scan.full_interval`/`full_max` default 24h (was
+      3m/15m); the watcher counts lost events (`watcher_missed` status field +
+      `crosssync_folder_watcher_missed_total` metric) and each loss triggers
+      one full catch-up pass. Live: startup log `next full safety scan in
+      24h0m0s` (was 3m); field/metric 0 on both nodes; write → Tower 10.2 s,
+      NAS-02 14.2 s, delete → 0.6 s / 3.3 s; 741/741, pending 0/0.
+- [ ] Product hygiene (gap 5): nested `testdata` conflict dirs, `.BvMUBI`
+      partial drift-unknown, conflict count includes dirs, compose memory
+      limit, `events.db-wal` watch.
+- [ ] After a restart the 5 s refresher's pending rebuild (`Ix.ListAll`, 1.06M
+      rows) and `JoinIdentical` still run for tens of seconds (no longer block
+      a resume's pass start).
 - [x] Resume after a daemon restart: fixed `f17513b` (0.1.259) — the writer
       was the boot `CleanupStaleTemps` sweep (whole-tree walk under
       `f.mu.Lock`, paused folders included). Now 0.03 s to pass start after a
