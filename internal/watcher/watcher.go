@@ -88,11 +88,11 @@ func (w *Watcher) Start() error {
 // addTree recursively adds a watch to every directory under dir, skipping
 // reserved namespaces (our own staging/versioning areas).
 //
-// walkfd: the install is one walk of the whole share (108,450 directories on
-// the Assets folder) and on shfs filepath.WalkDir's full-path lstat makes it
-// ~4.6x slower than fstatat on the open dirfd — the same reason the scanner
-// walk moved to walkfd. A boot or resume waits for this walk before the
-// folder is watched.
+// walkfd: the install walks the whole share (108,450 directories on the
+// Assets folder) with dirfd-relative stat. Measured: 2m8s before and after
+// (12:31:14 → 12:33:22 resume install) — the cost is one inotify_add_watch
+// syscall per directory (each a path lookup through FUSE), not the walk's
+// stat, so walkfd alone does not shorten it.
 func (w *Watcher) addTree(dir string) error {
 	return walkfd.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {

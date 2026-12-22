@@ -182,6 +182,7 @@ the 60 s idle TTL has closed the handle (testing tool only).
 | `f17513b` | 0.1.259 | **Boot stale-temp sweep no longer blocks scans** — `CleanupStaleTemps` skips paused folders, reads `f.Stager` under `RLock` and runs the whole-tree sweep unlocked (it held `f.mu.Lock` for the walk: 37–52 s resume delay after a restart); `CleanupOrphans` walks with `walkfd`. Tests `TestCleanupStaleTempsSkipsPausedFolders`, `TestCleanupStaleTempsDoesNotHoldTheFolderLock`. |
 | `9acfedb` | 0.1.261 | **Full walk is a daily backstop; lost watch events counted and caught up** — `scan.full_interval`/`full_max` defaults 3m/15m → 24h/24h; watcher counts fsnotify overflow (1) and dropped batches (paths) into `watcher_missed` (`/api/status` field + `crosssync_folder_watcher_missed_total` metric) and signals `Lost()`; the folder consumer runs one full catch-up pass. Tests `TestWatcherCountsDroppedBatch`, `TestWatcherCountsOverflow`, `TestLostWatchEventTriggersAFullCatchUpPass`. |
 | `218b35c` | 0.1.263 | **Hygiene fixes** — conflict copies counted as files only (`type IN (0,2)`; a conflict dir no longer counts); `CheckDrift` applies the include (whitelist) gate like the scanner; a file that fails to hash (unreadable / I/O error) is logged — first five per pass with path + error, then a count (`Scanner.SetLogf` → `n.Logf`). Live: the log named the unreadable `.BvMUBI` partial (`permission denied`; daemon is uid 99, the file root:root 0600). Tests `TestStatsConflictCountsFilesOnly`, `TestDriftCheckAppliesTheIncludeGate`, `TestHashFailureIsLogged` (non-root unix). |
+| `f40bf84` | 0.1.265 | **Paused folders out of the 5 s pending refresher** — `Node.RefreshPendingStats` skips paused folders (a paused folder's pending lists are read by no round; after a restart the build is an `Ix.ListAll` over 1.06M rows on the refresher — measured in the 0.1.257 post-restart dumps). Test `TestRefreshPendingStatsSkipsPausedFolders` + `Engine.PendingRefreshedAt`. `watcher.addTree` moved to `walkfd` (measured neutral: install 2m8s → 2m8s; the cost is 108,450 `inotify_add_watch` calls). |
 
 Supporting work already deployed (same arc): watcher `Change{Path,Removed}` with
 one-pass delete confirmation (15+ min → 21 s); `Stats()` cache (0.1.200); walk worker
@@ -386,10 +387,11 @@ for them), but the refresher itself is busy that long.
 
 ## 9. Current machine state (end of 2026-12-21)
 
-- **Tower** `192.168.18.36:55556`: **0.1.263**, container running, 8 GiB cap
+- **Tower** `192.168.18.36:55556`: **0.1.265**, container running, 8 GiB cap
   (`docker update`; host lacks swap limit support). TestSync 741 files, pending
   0/0, shared_peers 1; Assets **paused** (1,061,390 files; index schema 3).
-- **NAS-02** `100.87.122.41:55556`: **0.1.263**, TestSync 741, pending 0/0,
+  The `.BvMUBI` partial was removed by the operator.
+- **NAS-02** `100.87.122.41:55556`: **0.1.265**, TestSync 741, pending 0/0,
   shared_peers 1; Assets paused (1,061,322). Never SSH into NAS-02 without
   explicit permission.
 - Both connected, TestSync shared both ways. CI green for
@@ -469,9 +471,13 @@ for them), but the refresher itself is busy that long.
       root:root 0600). Still open: delete the `.BvMUBI` partial (needs
       approval), testdata conflict dirs cleanup, compose memory limit,
       `events.db-wal` watch.
-- [ ] After a restart the 5 s refresher's pending rebuild (`Ix.ListAll`, 1.06M
-      rows) and `JoinIdentical` still run for tens of seconds (no longer block
-      a resume's pass start).
+- [x] After a restart the 5 s refresher rebuilt pending lists for PAUSED
+      folders too (`ensurePendingLocked` → `Ix.ListAll`, 1.06M rows) — fixed
+      `f40bf84` (0.1.265): `RefreshPendingStats` skips paused folders; verified
+      right after a restart: 0 `rebuildPendingLocked` goroutines with Assets
+      paused. Still open: a paused folder's counts now sit at their last
+      values until a resume (the resume's round rebuilds them), and
+      `JoinIdentical` inside a session round still scans the whole index.
 - [x] Resume after a daemon restart: fixed `f17513b` (0.1.259) — the writer
       was the boot `CleanupStaleTemps` sweep (whole-tree walk under
       `f.mu.Lock`, paused folders included). Now 0.03 s to pass start after a
@@ -479,13 +485,16 @@ for them), but the refresher itself is busy that long.
       `TestCleanupStaleTempsDoesNotHoldTheFolderLock`.
 - [ ] `MetaSnapshot` costs ~17–18 s of each full walk (1.06M-row SELECT → map,
       before `walked` increments) — consider overlapping or a cheaper build.
-- [ ] A resumed folder's watcher reinstall walks all 108k dirs (minutes) and
-      holds `StartFolderWatchers`' WaitGroup — `startup_scanning` stayed true
-      for ~55 s after an unpause/pause cycle at boot.
+- [ ] A resumed folder's watcher reinstall walks all 108k dirs: measured
+      **2m8s** (resume 12:31:14 → `watcher: watching` 12:33:22), the same
+      before and after `addTree` moved to walkfd — the cost is one
+      `inotify_add_watch` per directory (a path lookup through FUSE), not the
+      stat. `StartFolderWatches`/`startup_scanning` wait for it.
+      (`f40bf84` moved addTree to walkfd, neutral.)
 
 ### Step 5: hygiene
-- [ ] Remove testdata conflict trees (both nodes), `.BvMUBI` partial (with approval;
-      root:root 0600, unreadable to the uid-99 daemon — needs root).
+- [ ] Remove testdata conflict trees (both nodes). `.BvMUBI` partial: removed by
+      the operator (was root:root 0600, unreadable to the uid-99 daemon).
 - [x] Conflict count = files only; drift uses scanner exclusions
       (`218b35c`, 0.1.263): conflict copies count `type IN (0,2)`; `CheckDrift`
       applies the include gate (the scanner's other exclusion); unreadable
