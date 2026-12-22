@@ -179,6 +179,7 @@ the 60 s idle TTL has closed the handle (testing tool only).
 | `92e5754` | 0.1.255 | **Drift check** — `RunMaintenance` skips paused folders (their staleness is by design; no 1.06M-entry walk of a folder the operator parked), `CheckDrift` takes `f.mu.RLock` (read-only) and walks with `walkfd`. |
 | `d12f98f` | 0.1.256 | **`Stats()` cache hits on a reopened index** — the guard `statsWrites != 0` read a fresh/reopened index (writes 0) as "never computed": every call recomputed the 1.06M-row aggregate (~35 s live), on the 5 s refresher forever and again at a first pass's start. Now keyed on `statsAt`. |
 | `f97b582` | 0.1.257 | **Covering index for `Stats`** (schema 3): `files_stats(deleted, type, size, name)`, `INDEXED BY`; the aggregate no longer scans the table (every row carries the `blocks` blob). Local 200k rows: 245 → 97 ms. |
+| `f17513b` | 0.1.259 | **Boot stale-temp sweep no longer blocks scans** — `CleanupStaleTemps` skips paused folders, reads `f.Stager` under `RLock` and runs the whole-tree sweep unlocked (it held `f.mu.Lock` for the walk: 37–52 s resume delay after a restart); `CleanupOrphans` walks with `walkfd`. Tests `TestCleanupStaleTempsSkipsPausedFolders`, `TestCleanupStaleTempsDoesNotHoldTheFolderLock`. |
 
 Supporting work already deployed (same arc): watcher `Change{Path,Removed}` with
 one-pass delete confirmation (15+ min → 21 s); `Stats()` cache (0.1.200); walk worker
@@ -331,11 +332,12 @@ entries):** started 23:21:46 → finished 23:26:21 = **275 s** — walk ~163 s a
 7,186/s, 70 files hashed, 1,391 changes applied. Before walkfd the same pass
 was ≥ 13 min of walk alone (1,493/s).
 
-### Pause → resume: why a first pass took 35–39 s to start (0.1.255–0.1.257)
+### Pause → resume: why a first pass took 35–52 s to start (0.1.255–0.1.259)
 
 Measured on Tower via `POST /api/folders/{id}/pause` and `/api/status` polled
-every 100–250 ms: unpause → scan `running: true` took 34.7–39.0 s on three
-runs / three builds. Goroutine dumps at the stall gave three causes, all fixed:
+every 50–250 ms: unpause → scan `running: true` took 34.7–39.0 s on three
+runs / three builds (steady state) and 36.8 s / 51.6 s right **after a daemon
+restart**. Goroutine dumps at the stalls gave four causes, all fixed:
 
 1. **`RunMaintenance` → `CheckDrift`** walked every folder, paused ones too,
    with `filepath.WalkDir` under `f.mu.Lock` (at boot); the resume's
@@ -347,32 +349,46 @@ runs / three builds. Goroutine dumps at the stall gave three causes, all fixed:
    `d12f98f` (0.1.256): keyed on `statsAt`.
 3. **The aggregate scanned the whole `files` table** — every row carries the
    `blocks` blob. `f97b582` (0.1.257): covering index `files_stats`.
+4. **`CleanupStaleTemps` (boot) swept every folder under `f.mu.Lock`** —
+   `Stager.CleanupOrphans` is a whole-tree `filepath.WalkDir` (same-directory
+   `.sfx-*` temps live at any depth) and ran on paused folders too. A dump
+   2 s after a post-restart unpause showed the resume parked at `f.mu.RLock`
+   while the sweep walked the 1.06M-entry Assets tree. `f17513b` (0.1.259):
+   paused folders skipped, `f.Stager` read under `RLock` and the sweep runs
+   unlocked, walk via `walkfd`.
 
-After 0.1.257: steady-state unpause → pass running **0.03 s** (3 cycles); the
-pass then spends ~17–18 s building the `MetaSnapshot` before `walked` moves,
-then walks at ~7,100/s. **Still open:** the first resume *after a daemon
-restart* was 51.6 s (23:57) and 36.8 s (23:50) late; the dumps in that window
-show the resume parked at `f.mu.RLock` while full-index passes run
-(`pending_incremental.rebuildPendingLocked` → `Ix.ListAll` on the 5 s
-refresher; `JoinIdentical` → `scanRow`) — a writer holds `f.mu` meanwhile.
-Not root-caused yet (§10 Step 4).
+After 0.1.259: unpause → pass running **0.03 s**, both in steady state
+(3 cycles) and as the first resume after a restart (verified 00:19); the pass
+then spends ~17–18 s building the `MetaSnapshot` before `walked` moves, then
+walks at ~7,100/s. Tests: `TestCleanupStaleTempsSkipsPausedFolders`,
+`TestCleanupStaleTempsDoesNotHoldTheFolderLock` (both fail on pre-0.1.259).
+
+Still open (unrelated, seen in the same dumps): after a restart the 5 s
+refresher's `pending_incremental.rebuildPendingLocked` (`Ix.ListAll`, 1.06M
+rows) and `JoinIdentical` → `scanRow` run for tens of seconds; a first resume
+that lands in that window now starts its pass (`f.mu.RLock` no longer waits
+for them), but the refresher itself is busy that long.
 
 ---
 
 ## 9. Current machine state (end of 2026-12-21)
 
-- **Tower** `192.168.18.36:55556`: **0.1.257**, container running, 8 GiB cap
+- **Tower** `192.168.18.36:55556`: **0.1.259**, container running, 8 GiB cap
   (`docker update`; host lacks swap limit support). TestSync 741 files, pending
   0/0, shared_peers 1; Assets **paused** (1,061,390 files; index schema 3).
-- **NAS-02** `100.87.122.41:55556`: **0.1.257**, TestSync 741, pending 0/0,
+- **NAS-02** `100.87.122.41:55556`: **0.1.259**, TestSync 741, pending 0/0,
   shared_peers 1; Assets paused (1,061,322). Never SSH into NAS-02 without
   explicit permission.
 - Both connected, TestSync shared both ways. CI green for
   `560c5ac` (0.1.253), `777d85e` (0.1.254), `92e5754` (0.1.255),
-  `d12f98f` (0.1.256), `f97b582` (0.1.257) — runs 50970683395, 50972039911,
-  50973133480, 50974976515. All deployed to both nodes (`/api/update/apply`).
-- Nothing running in the agent shell. Assets untouched after the last probe
-  (paused, scan cancelled at walked 0).
+  `d12f98f` (0.1.256), `f97b582` (0.1.257), `f17513b` (0.1.259) — runs
+  50970683395, 50972039911, 50973133480, 50974976515, 50978075434. Both nodes
+  self-updated to 0.1.259.
+- Note (00:04–00:17): the UI/a caller resumed Assets on Tower right after the
+  0.1.258 restart; it ran one full pass on 0.1.259 (started 00:12:40 after a
+  2 min watcher install, finished 00:17:08 = 268 s) and was paused again at
+  00:17:15 (`paused: true` in config; it survived the 00:19 restart).
+- Nothing running in the agent shell.
 
 ---
 
@@ -420,10 +436,11 @@ Not root-caused yet (§10 Step 4).
       1.06M-entry pass **275 s** (was ≥ 13 min walk alone).
 - [ ] Full scan becomes scheduled backstop; instrument missed-event count.
       (Criterion E — not started.)
-- [ ] Resume after a daemon restart can still start its first pass 37–52 s
-      late (`f.mu.RLock` wait; full-index `rebuildPendingLocked`/`JoinIdentical`
-      running — §8). Root-cause the writer; the 5 s `RefreshPendingStats`
-      pass over 1.06M rows touches the paused→resumed folder right after boot.
+- [x] Resume after a daemon restart: fixed `f17513b` (0.1.259) — the writer
+      was the boot `CleanupStaleTemps` sweep (whole-tree walk under
+      `f.mu.Lock`, paused folders included). Now 0.03 s to pass start after a
+      restart; tests `TestCleanupStaleTempsSkipsPausedFolders`,
+      `TestCleanupStaleTempsDoesNotHoldTheFolderLock`.
 - [ ] `MetaSnapshot` costs ~17–18 s of each full walk (1.06M-row SELECT → map,
       before `walked` increments) — consider overlapping or a cheaper build.
 - [ ] A resumed folder's watcher reinstall walks all 108k dirs (minutes) and
