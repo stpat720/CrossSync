@@ -19,11 +19,12 @@ files with a sync delay they don't notice — a save on one node appears on the 
 | C | An SMB delete is indexed (removed) on node A in ≤ ~15 s without a walk | **verified** (removal event + one-pass confirmation, 21 s) |
 | D | An indexed change is offered to the peer and arrives on node B within seconds | **verified** — full loop both ways: fresh save 12.7 s, old-mtime file 2.0 s, NAS-02→Tower edit 1.3 s (§3 rung 1234, §6) |
 | E | A full scan is a scheduled backstop (e.g. daily), not a near-continuous loop | not started |
-| F | A full scan's CPU cost is fixed (profiled), not ~440 µs/entry | not started (profiler shipped) |
+| F | A full scan's CPU cost is fixed (profiled), not ~440 µs/entry | **fixed** (0.1.253–0.1.254) — live walk 1,493 → **7,186 entries/s**; whole 1.06M-entry pass 275 s (§8) |
 | G | Startup has no blind window: writes during restart/first pass are still indexed | **verified** — boot order pinned by test; live `/api/restart` write indexed 0.8 s after daemon start, peer +0.1 s (§7) |
 
-Criteria D and G are now verified live (rungs 123, 1234 and the startup window);
-E and F are queued, and C carried a single unreproduced outlier (§3 rung 1234).
+Criteria D, F and G are now verified live (rungs 123, 1234, the startup window
+and the walk profile); E is still queued, and C carried a single unreproduced
+outlier (§3 rung 1234).
 
 ---
 
@@ -173,6 +174,11 @@ the 60 s idle TTL has closed the handle (testing tool only).
 | `506365a` | 0.1.248 | **Follow-up passes kick a sync round** — the settle follow-up and the deletion-confirmation pass no longer leave their change for the next 10 s tick (fresh save → peer 21.3 s → 12.7 s). |
 | `2b525ef` | 0.1.250 | **Startup-window tests** — `startWatchersAndFirstPass` extracted and pinned (`TestBootOrderInstallsWatchersBeforeTheFirstPass`), write-during-first-pass and dir-created+populated-one-go tests. |
 | `bab7df4` | 0.1.251 | **A walk that applied changes kicks a sync round** — startup/safety walk no longer waits for the 10 s tick (restart-write peer hop 10.9 s → 0.1 s). |
+| `560c5ac` | 0.1.253 | **walkfd** — `internal/walkfd`.`WalkDir`: fstatat relative to the open dirfd (what `find -printf` does), not a full-path lstat through shfs. Probe 20k entries: 1,620 → 7,530–7,645 entries/s (4.6×); live walk 1,493 → 3,020/s. `cmd/walkprobe` measures it; the scanner's `walkTrees` uses it. |
+| `777d85e` | 0.1.254 | **Lean meta snapshot** (`index.MetaSnapshot`: name/size/mtime/type, no block lists, ~140 MB on 1.06M rows) — full walks answer their unchanged check from one sequential scan instead of a `GetMany` per directory (50% of walk CPU in the post-walkfd profile; old full-row snapshot was 22.8 GB). Live walk **3,020 → 7,186 entries/s**; whole pass 275 s. |
+| `92e5754` | 0.1.255 | **Drift check** — `RunMaintenance` skips paused folders (their staleness is by design; no 1.06M-entry walk of a folder the operator parked), `CheckDrift` takes `f.mu.RLock` (read-only) and walks with `walkfd`. |
+| `d12f98f` | 0.1.256 | **`Stats()` cache hits on a reopened index** — the guard `statsWrites != 0` read a fresh/reopened index (writes 0) as "never computed": every call recomputed the 1.06M-row aggregate (~35 s live), on the 5 s refresher forever and again at a first pass's start. Now keyed on `statsAt`. |
+| `f97b582` | 0.1.257 | **Covering index for `Stats`** (schema 3): `files_stats(deleted, type, size, name)`, `INDEXED BY`; the aggregate no longer scans the table (every row carries the `blocks` blob). Local 200k rows: 245 → 97 ms. |
 
 Supporting work already deployed (same arc): watcher `Change{Path,Removed}` with
 one-pass delete confirmation (15+ min → 21 s); `Stats()` cache (0.1.200); walk worker
@@ -187,7 +193,7 @@ default); profiler endpoint (0.1.234).
 | --- | --- | --- |
 | Per-directory range scan (`ListDir`) lookups | 1,800 → **858 entries/s** (−50%) | reverted — range includes every DESCENDANT; child filter in Go |
 | Batched `IN` lookups (`GetMany` prefetch) | 1,501–1,652 vs 1,690 — noise | code kept, neutral |
-| Whole-index row snapshot per pass | 1,853 vs 1,782 — no gain; memory suspect | **default off** (`876ab2c`) |
+| Whole-index row snapshot per pass | 1,853 vs 1,782 — no gain; 22.8 GB RSS | **default off** — superseded by the lean `MetaSnapshot` (0.1.254: name/size/mtime/type only, ~140 MB, 7,186/s live) |
 | Walk workers 8 | 1,618 vs 1,690–1,800 — worse | default 1 worker; `CROSSSYNC_WALK_WORKERS` override |
 | Skip paused folders (first try) | `TestSeparateFoldersSyncConcurrently` failed | reverted, re-landed with concurrency |
 
@@ -306,27 +312,67 @@ pair kept the last served files open indefinitely. Fixed in `247ebe3`
 | 0.1.226 stat cuts | 8 | 1,782 | recovered |
 | 0.1.232 snapshot | 8 | 1,853 | no gain; off by default |
 | 0.1.233 single worker | 1 | **2,131** | best deployed |
+| 0.1.252 live walk | 1 | 1,493 | live Assets walk (contended) |
+| 0.1.253 walkfd | 1 | 3,020 live / 7,530–7,645 probe | fstatat on the open dirfd |
+| 0.1.254 + MetaSnapshot | 1 | **6,500–7,186 live** | walk phase; full pass 275 s |
 
-Reference: `find` readdir-only 26.5–29.4k/s; `find` + stat 7,367/s.
-Walk at 2,131/s ≈ 9.2 min for 1.17M; whole pass 23–40 min (walk + hash + renames +
-index writes + apply + contention).
+Reference: `find` readdir-only 26.5–29.4k/s; `find` + stat 7,367/s (fts:
+fstatat on the dirfd — the same syscall the walker now uses).
+
+**Profile 2, live walk on 0.1.253 (Assets, 1.06M entries, 30 s, 26.6% CPU):**
+`prefetcher.lookup` 50% of the walk (SQLite `GetMany` 38%, a redundant
+`os.ReadDir` per directory 10%), walkfd fstatat 14%, directory opens 15%.
+The first profile (1,493/s) was `os.Lstat` 23% + `os.ReadDir` 31% — the
+full-path lstat through FUSE and the per-directory readdir. walkfd removed
+the first; `MetaSnapshot` removed the second and the per-directory queries.
+
+**Full pass on 0.1.254, live (Assets: 1,061,322 files, 1,169,843 walk
+entries):** started 23:21:46 → finished 23:26:21 = **275 s** — walk ~163 s at
+7,186/s, 70 files hashed, 1,391 changes applied. Before walkfd the same pass
+was ≥ 13 min of walk alone (1,493/s).
+
+### Pause → resume: why a first pass took 35–39 s to start (0.1.255–0.1.257)
+
+Measured on Tower via `POST /api/folders/{id}/pause` and `/api/status` polled
+every 100–250 ms: unpause → scan `running: true` took 34.7–39.0 s on three
+runs / three builds. Goroutine dumps at the stall gave three causes, all fixed:
+
+1. **`RunMaintenance` → `CheckDrift`** walked every folder, paused ones too,
+   with `filepath.WalkDir` under `f.mu.Lock` (at boot); the resume's
+   `runPendingScan` sat at `f.mu.RLock` for its duration. `92e5754` (0.1.255):
+   paused folders skipped, `RLock`, `walkfd`.
+2. **`Stats()` cache never hit on an index reopened with no writes** (the
+   `statsWrites != 0` guard): the 5 s status refresher and `scanPassRemovals`
+   each recomputed the 1.06M-row aggregate (~35 s each, concurrently).
+   `d12f98f` (0.1.256): keyed on `statsAt`.
+3. **The aggregate scanned the whole `files` table** — every row carries the
+   `blocks` blob. `f97b582` (0.1.257): covering index `files_stats`.
+
+After 0.1.257: steady-state unpause → pass running **0.03 s** (3 cycles); the
+pass then spends ~17–18 s building the `MetaSnapshot` before `walked` moves,
+then walks at ~7,100/s. **Still open:** the first resume *after a daemon
+restart* was 51.6 s (23:57) and 36.8 s (23:50) late; the dumps in that window
+show the resume parked at `f.mu.RLock` while full-index passes run
+(`pending_incremental.rebuildPendingLocked` → `Ix.ListAll` on the 5 s
+refresher; `JoinIdentical` → `scanRow`) — a writer holds `f.mu` meanwhile.
+Not root-caused yet (§10 Step 4).
 
 ---
 
 ## 9. Current machine state (end of 2026-12-21)
 
-- **Tower** `192.168.18.36:55556`: 0.1.251, container running, 8 GiB cap
-  (`docker update`; host lacks swap limit support). TestSync active 741 files
-  (all r123x test files removed; no `testdata` dir left), Assets paused (1,061,322).
-- **NAS-02** `100.87.122.41:55556`: 0.1.251, TestSync active 741 (was stuck at
-  741 with `startup_scanning=true` before 0.1.244; both nodes now advertise
-  TestSync to each other), Assets paused. Never SSH into NAS-02 without explicit
-  permission.
-- Both connected, TestSync shared both ways, pending 0/0. Last red CI run was
-  `1d691ed` (reverted `2b7fc2a`); `16ced62`, `247ebe3` and the docs commits were
-  green (Test, Vet, Race, Lint, Build, Publish) and deployed to both nodes
-  (0.1.244 at 20:30, 0.1.246 at 20:45).
-- Nothing running in the agent shell.
+- **Tower** `192.168.18.36:55556`: **0.1.257**, container running, 8 GiB cap
+  (`docker update`; host lacks swap limit support). TestSync 741 files, pending
+  0/0, shared_peers 1; Assets **paused** (1,061,390 files; index schema 3).
+- **NAS-02** `100.87.122.41:55556`: **0.1.257**, TestSync 741, pending 0/0,
+  shared_peers 1; Assets paused (1,061,322). Never SSH into NAS-02 without
+  explicit permission.
+- Both connected, TestSync shared both ways. CI green for
+  `560c5ac` (0.1.253), `777d85e` (0.1.254), `92e5754` (0.1.255),
+  `d12f98f` (0.1.256), `f97b582` (0.1.257) — runs 50970683395, 50972039911,
+  50973133480, 50974976515. All deployed to both nodes (`/api/update/apply`).
+- Nothing running in the agent shell. Assets untouched after the last probe
+  (paused, scan cancelled at walked 0).
 
 ---
 
@@ -363,10 +409,26 @@ index writes + apply + contention).
       `TestDirectoryCreatedAndPopulatedInOneGoIsNotMissed`,
       `TestScanAllKicksWhenItAppliesChanges`.
 
-### Step 4: performance (after watcher is primary)
-- [ ] Capture `/api/debug/profile?seconds=30` during a walk.
-- [ ] Fix per-entry CPU (target ~7,000 entries/s).
+### Step 4: performance — walk fixed (0.1.253–0.254), residual items open
+- [x] Capture `/api/debug/profile?seconds=30` during a walk. First profile
+      (0.1.252): 14.65 s samples, 70% raw syscalls, `os.ReadDir` 31%,
+      `os.Lstat` 23%, index prefetch 18%. Second (0.1.253): 26.6% CPU,
+      `prefetcher.lookup` 50% (`GetMany` 38% + redundant `os.ReadDir` 10%),
+      walkfd fstatat 14%, dir opens 15% (§8).
+- [x] Fix per-entry CPU (target ~7,000 entries/s): `walkfd` (0.1.253) →
+      3,020/s live; lean `MetaSnapshot` (0.1.254) → **7,186/s live**; whole
+      1.06M-entry pass **275 s** (was ≥ 13 min walk alone).
 - [ ] Full scan becomes scheduled backstop; instrument missed-event count.
+      (Criterion E — not started.)
+- [ ] Resume after a daemon restart can still start its first pass 37–52 s
+      late (`f.mu.RLock` wait; full-index `rebuildPendingLocked`/`JoinIdentical`
+      running — §8). Root-cause the writer; the 5 s `RefreshPendingStats`
+      pass over 1.06M rows touches the paused→resumed folder right after boot.
+- [ ] `MetaSnapshot` costs ~17–18 s of each full walk (1.06M-row SELECT → map,
+      before `walked` increments) — consider overlapping or a cheaper build.
+- [ ] A resumed folder's watcher reinstall walks all 108k dirs (minutes) and
+      holds `StartFolderWatchers`' WaitGroup — `startup_scanning` stayed true
+      for ~55 s after an unpause/pause cycle at boot.
 
 ### Step 5: hygiene
 - [ ] Remove testdata conflict trees (both nodes), `.BvMUBI` partial (with approval).
