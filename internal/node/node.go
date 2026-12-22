@@ -797,6 +797,7 @@ func (n *Node) AddFolder(fc config.Folder) (*Folder, error) {
 	eng.Include = inc
 	eng.Direction = fc.SyncDirection()
 	sc := scanner.New(fc.Path, ix, ig)
+	sc.SetLogf(n.Logf)
 	if inc != nil {
 		sc.SetInclude(inc)
 	}
@@ -3356,6 +3357,7 @@ func (n *Node) UpdateFolder(id string, fc config.Folder) (*Folder, error) {
 	f.Engine.Direction = fc.SyncDirection()
 	f.Engine.HoldLocal = f.Hold.Move
 	sc := scanner.New(fc.Path, f.Ix, ig)
+	sc.SetLogf(n.Logf)
 	if inc != nil {
 		sc.SetInclude(inc)
 	}

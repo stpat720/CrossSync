@@ -115,6 +115,33 @@ func TestStatsCacheHoldsForAReopenedIndexWithNoWrites(t *testing.T) {
 	}
 }
 
+// TestStatsConflictCountsFilesOnly: conflict copies are counted as FILES —
+// a directory whose name carries the conflict suffix (conflict copies of
+// directories are directories) must not join the "N conflict copies" figure.
+func TestStatsConflictCountsFilesOnly(t *testing.T) {
+	ix, err := Open(filepath.Join(t.TempDir(), "data.db"), "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ix.Close() }()
+	for _, fi := range []*FileInfo{
+		{Name: "notes.sync-conflict-20240101-000000-ABC.txt", Type: TypeFile, Size: 7},
+		{Name: "dir.sync-conflict-20240101-000000-ABC", Type: TypeDirectory},
+		{Name: "plain.txt", Type: TypeFile, Size: 3},
+	} {
+		if err := ix.Put(fi); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := ix.Stats("sync-conflict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ConflictFiles != 1 || st.ConflictBytes != 7 {
+		t.Fatalf("conflict copies = %d files / %d bytes, want 1 / 7 (the dir must not count)", st.ConflictFiles, st.ConflictBytes)
+	}
+}
+
 // TestStatsQueryIsCovering: the aggregate must never scan the TABLE — every
 // row carries the blocks blob, and a whole-table scan is what made it 35-56 s
 // on the live 1.06M-row index. Migration 2 -> 3 adds files_stats(deleted,

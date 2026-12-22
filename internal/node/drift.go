@@ -99,6 +99,15 @@ func (n *Node) CheckDrift(id string) (DriftReport, error) {
 				return nil
 			}
 		}
+		// The include (whitelist) gate is the scanner's OTHER exclusion: with
+		// a whitelist set, a path that does not match is never indexed, so it
+		// is not drift either. Same rule as the scanner's walk — no SkipDir
+		// for a directory, a descendant may still match.
+		if f.Engine != nil && f.Engine.Include != nil {
+			if matched, _ := f.Engine.Include.Match(relSlash, d.IsDir()); !matched {
+				return nil
+			}
+		}
 		seen[relSlash] = struct{}{}
 		return nil
 	})

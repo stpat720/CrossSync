@@ -199,6 +199,13 @@ type Scanner struct {
 	// this is how a test lands a pause deterministically in the middle of the
 	// hash phase instead of racing the clock. Nil in production.
 	hashHook func(name string)
+
+	// logf receives the scanner's own diagnostic lines: today, a file that
+	// could not be hashed (first five per pass, then a count). Nil is silent.
+	// A file that cannot be read used to be dropped from the index with no
+	// trace — the drift check's only "unknown" entry on the 1.06M-entry
+	// Assets share was such a leftover and nothing said why.
+	logf func(string, ...any)
 	// forceHash makes the NEXT scan re-hash every file instead of trusting
 	// (size, mtime). An operator-triggered verified scan: content changes that
 	// preserved both size and mtime (rsync -a, restore tools, coarse SMB
@@ -294,6 +301,11 @@ func (s *Scanner) SetCancel(fn func() bool) { s.cancelFn = fn }
 // SetHashHook installs a per-file hook that runs after a file has been hashed
 // (tests only; nil clears it). See the hashHook field.
 func (s *Scanner) SetHashHook(fn func(name string)) { s.hashHook = fn }
+
+// SetLogf installs the scanner's diagnostic logger (see the logf field). The
+// node passes its own logger so "file could not be hashed" is visible there
+// instead of the file just never appearing in the index.
+func (s *Scanner) SetLogf(fn func(string, ...any)) { s.logf = fn }
 
 // SetWorkers sets the hash reader pool for this scanner, clamped to
 // [1, runtime.NumCPU()]: more readers than CPUs cannot add throughput (they
@@ -2206,6 +2218,7 @@ func (s *Scanner) hashPending(pendings []pending, sink func([]Change) error, onD
 		commit()
 	}()
 	var hashed int32
+	var hashFailed int64
 	emit := func() {
 		if onDone != nil {
 			onDone(int(atomic.LoadInt32(&hashed)))
@@ -2230,6 +2243,14 @@ func (s *Scanner) hashPending(pendings []pending, sink func([]Change) error, onD
 				if err != nil {
 					// A file that vanished mid-scan is treated as a
 					// deletion; the next scan's deleted pass picks it up.
+					// Anything else (unreadable, I/O error) is NOT indexed
+					// and NOT a change — but it must not be silent: log the
+					// first five of the pass and a count after the workers
+					// finish. Without this an unreadable leftover simply
+					// never appears in the index and nothing says why.
+					if n := atomic.AddInt64(&hashFailed, 1); n <= 5 && s.logf != nil {
+						s.logf("scanner: %s: hash failed: %v", p.rel, err)
+					}
 					continue
 				}
 				st, serr := statForHash(p.abs)
@@ -2282,6 +2303,9 @@ func (s *Scanner) hashPending(pendings []pending, sink func([]Change) error, onD
 	wg.Wait()
 	close(queue)
 	<-writerDone
+	if n := atomic.LoadInt64(&hashFailed); n > 5 && s.logf != nil {
+		s.logf("scanner: %d file(s) could not be hashed this pass (not indexed; the first 5 are logged above)", n)
+	}
 	if s.cancelled() {
 		// Partial by construction: the producer stopped queueing and the
 		// workers stopped, so what is in `changes` is only the head of the

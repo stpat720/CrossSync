@@ -417,13 +417,18 @@ func (ix *Index) Stats(conflictSubstr string) (Stats, error) {
 // a covering scan of the small (deleted, type, size, name) index instead of the
 // whole table with its blocks blobs — every column read here is in that index.
 // The plan is pinned by TestStatsQueryIsCovering.
+//
+// ConflictFiles/ConflictBytes are FILES only (type IN (0,2), like Files): a
+// directory whose name carries the conflict suffix is a conflict dir, not a
+// conflict file, and counting it made the "N conflict copies" figure include
+// folders (conflict copies of directories are created as directories).
 const statsQuery = `SELECT
 	COALESCE(SUM(CASE WHEN deleted=0 AND type IN (0,2) THEN 1 ELSE 0 END),0),
 	COALESCE(SUM(CASE WHEN deleted=0 AND type IN (0,2) THEN size ELSE 0 END),0),
 	COALESCE(SUM(CASE WHEN deleted=0 AND type=1 THEN 1 ELSE 0 END),0),
 	COALESCE(SUM(CASE WHEN deleted=1 THEN 1 ELSE 0 END),0),
-	COALESCE(SUM(CASE WHEN deleted=0 AND name LIKE ? THEN 1 ELSE 0 END),0),
-	COALESCE(SUM(CASE WHEN deleted=0 AND name LIKE ? THEN size ELSE 0 END),0)
+	COALESCE(SUM(CASE WHEN deleted=0 AND type IN (0,2) AND name LIKE ? THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN deleted=0 AND type IN (0,2) AND name LIKE ? THEN size ELSE 0 END),0)
 	FROM files INDEXED BY files_stats`
 
 // statsCacheTTL bounds how stale an UNCHANGED aggregate may be. Any write to the
