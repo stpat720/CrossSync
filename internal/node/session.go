@@ -467,54 +467,87 @@ func (n *Node) sendIndexes(conn *transfer.Conn, folders []string, peerID uint64)
 			return nil, err
 		}
 		maxSeq := f.Ix.MaxSeq()
-		var files []protocol.FileMessage
-		update := false
+		// Same generation we already told this peer about, and the peer is
+		// still in the session it was told in: delta only.
+		var (
+			delta      bool
+			deltaAfter int64
+		)
 		if peerIndexID, peerMaxSeq, storedPeerSession, ok, err := f.Ix.GetPeerIndex(peerID); err != nil {
 			return nil, err
 		} else if ok && peerIndexID == indexID && n.sessionValid(storedPeerSession, livePeerSession) {
-			// Same generation we already told this peer about, and the
-			// peer is still in the session it was told in: delta only.
-			update = true
-			if err := f.Ix.ListAfter(peerMaxSeq, func(fi *index.FileInfo) error {
-				files = append(files, toFileMessage(fi))
-				return nil
-			}); err != nil {
-				return nil, err
-			}
-		} else {
-			if err := f.Ix.ListAll(func(fi *index.FileInfo) error {
-				files = append(files, toFileMessage(fi))
-				return nil
-			}); err != nil {
-				return nil, err
-			}
+			delta, deltaAfter = true, peerMaxSeq
 		}
-		n.SentEntries.Add(int64(len(files)))
-		// Stream the folder in frames when the peer supports chunked index
-		// messages (protocol rev >= 1). A revision-0 peer sweeps its view on
-		// EVERY full frame, so it must receive the whole folder in one frame
-		// (the legacy behavior, capped by maxMessageSize).
+
 		if conn.PeerProtocol >= 1 {
-			total := len(files)
-			for start := 0; ; {
-				end := start + indexChunkSize
-				if end > total {
-					end = total
-				}
+			// Stream the index in frames AS IT IS READ. The old code collected
+			// every entry of the folder into one []FileMessage first and then
+			// chunked it — for Assets (1.06M entries, each with its block
+			// hashes) that is the whole index resident at once. Measured
+			// 2026-12-22 14:39:46Z: the 8 GiB daemon (cgroup OOM-killed,
+			// 8.27 GB anon-rss) died ~12 s into its first index exchange with
+			// NAS-02 after Assets was unpaused. One frame (indexChunkSize
+			// entries) is live at a time; the final frame is ALWAYS sent
+			// (possibly empty — the receiver treats it as "whole index in
+			// hand" and the empty-folder case relies on it).
+			chunk := make([]protocol.FileMessage, 0, indexChunkSize)
+			sent := 0
+			flush := func(final bool) error {
 				fm := &protocol.IndexMsg{
-					Folder: id, Files: files[start:end], Update: update,
-					IndexID: indexID, MaxSeq: maxSeq, Final: end == total,
+					Folder: id, Files: chunk, Update: delta,
+					IndexID: indexID, MaxSeq: maxSeq, Final: final,
 				}
 				if err := conn.Send(&protocol.Message{Type: protocol.MsgIndex, Index: fm}); err != nil {
-					return nil, err
+					return err
 				}
-				if end == total {
-					break
-				}
-				start = end
+				sent += len(chunk)
+				chunk = make([]protocol.FileMessage, 0, indexChunkSize)
+				return nil
 			}
-		} else if err := conn.Send(&protocol.Message{Type: protocol.MsgIndex, Index: &protocol.IndexMsg{
-			Folder: id, Files: files, Update: update, IndexID: indexID, MaxSeq: maxSeq, Final: true,
+			visit := func(fi *index.FileInfo) error {
+				chunk = append(chunk, toFileMessage(fi))
+				if len(chunk) >= indexChunkSize {
+					return flush(false)
+				}
+				return nil
+			}
+			var lerr error
+			if delta {
+				lerr = f.Ix.ListAfter(deltaAfter, visit)
+			} else {
+				lerr = f.Ix.ListAll(visit)
+			}
+			if lerr != nil {
+				return nil, lerr
+			}
+			if err := flush(true); err != nil {
+				return nil, err
+			}
+			n.SentEntries.Add(int64(sent))
+			snaps = append(snaps, indexSnapshot{folder: id, indexID: indexID, maxSeq: maxSeq})
+			continue
+		}
+
+		// A revision-0 peer sweeps its view on EVERY full frame, so it must
+		// receive the whole folder in one frame (the legacy behaviour, capped
+		// by maxMessageSize).
+		var files []protocol.FileMessage
+		visit := func(fi *index.FileInfo) error {
+			files = append(files, toFileMessage(fi))
+			return nil
+		}
+		var lerr error
+		if delta {
+			lerr = f.Ix.ListAfter(deltaAfter, visit)
+		} else {
+			lerr = f.Ix.ListAll(visit)
+		}
+		if lerr != nil {
+			return nil, lerr
+		}
+		n.SentEntries.Add(int64(len(files)))
+		if err := conn.Send(&protocol.Message{Type: protocol.MsgIndex, Index: &protocol.IndexMsg{
+			Folder: id, Files: files, Update: delta, IndexID: indexID, MaxSeq: maxSeq, Final: true,
 		}}); err != nil {
 			return nil, err
 		}
