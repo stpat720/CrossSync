@@ -21,6 +21,7 @@ import (
 	"crosssync/internal/ignore"
 	"crosssync/internal/index"
 	"crosssync/internal/staging"
+	"crosssync/internal/walkfd"
 )
 
 // ChangeKind describes how a path changed relative to the index.
@@ -677,10 +678,18 @@ func (s *Scanner) SetWalkWorkers(n int) {
 // entries (and the partition directories themselves) are visited in the calling
 // goroutine, and each partition's children in its worker, whose first callback
 // (the partition directory) is skipped because the caller already reported it.
+//
+// The traversal is walkfd.WalkDir: filepath.WalkDir's contract, with each
+// entry's Info() taken as an fstatat on the open directory fd instead of an
+// lstat on the full path. On shfs (FUSE) that is the difference between one
+// lookup per entry and one per path component: measured on Tower's Assets
+// share, 20k entries walked at 1,620 entries/s with filepath.WalkDir and
+// 7,530-7,645/s with walkfd, and a 30 s CPU profile of the live walk had ~23%
+// of its samples in os.(*unixDirent).Info -> os.Lstat.
 func (s *Scanner) walkTrees(roots []string, visit fs.WalkDirFunc) error {
 	if s.walkWorkers < 2 {
 		for _, root := range roots {
-			if err := filepath.WalkDir(root, visit); err != nil {
+			if err := walkfd.WalkDir(root, visit); err != nil {
 				return err
 			}
 		}
@@ -695,7 +704,7 @@ func (s *Scanner) walkTrees(roots []string, visit fs.WalkDirFunc) error {
 			defer wg.Done()
 			for part := range jobs {
 				first := true
-				e := filepath.WalkDir(part, func(p string, d fs.DirEntry, err error) error {
+				e := walkfd.WalkDir(part, func(p string, d fs.DirEntry, err error) error {
 					if first {
 						first = false
 						if err != nil {
@@ -728,7 +737,7 @@ func (s *Scanner) walkTrees(roots []string, visit fs.WalkDirFunc) error {
 		// directory can be split; reading one as a directory is ENOTDIR, which
 		// is exactly the error a scoped pass would report instead of scanning.
 		if fi, serr := os.Stat(root); serr != nil || !fi.IsDir() {
-			if err := filepath.WalkDir(root, visit); err != nil {
+			if err := walkfd.WalkDir(root, visit); err != nil {
 				feedErr = err
 				break
 			}
@@ -750,7 +759,7 @@ func (s *Scanner) walkTrees(roots []string, visit fs.WalkDirFunc) error {
 		}
 		if len(parts) == 0 {
 			// Nothing below this root but files: one walk, no pool.
-			if err := filepath.WalkDir(root, visit); err != nil {
+			if err := walkfd.WalkDir(root, visit); err != nil {
 				feedErr = err
 				break
 			}
@@ -765,7 +774,7 @@ func (s *Scanner) walkTrees(roots []string, visit fs.WalkDirFunc) error {
 		// reported and never handed to a worker, because a worker would descend
 		// into what the walk just decided to skip.
 		pruned := map[string]bool{}
-		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		err := walkfd.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return visit(p, d, err)
 			}
