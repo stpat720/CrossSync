@@ -136,7 +136,7 @@ Detection was instant, but promotion never happened until the next event or the 
 | `bd6802d` | — | Status doc (short form). |
 | `1a8fb19` | 0.1.243 | `cmd/watchprobe` — standalone watcher probe (rung 1) + detailed status doc. |
 | `16ced62` | 0.1.244 | **Owed first pass is not "busy"** — `Node.FirstPassServing` gates `RequestRescan`/`FolderSync`/rescan endpoint; `scanAll(false)` skips only folders actually served; resume reinstalls the watcher (§6). |
-| `247ebe3` | next | **Serve handle idle sweep** — `serveHandleCache.sweep` from the 5 s refresher (idle handle kept a deleted inode / `.fuse_hidden` in the share). |
+| `247ebe3` | 0.1.246 | **Serve handle idle sweep** — `serveHandleCache.sweep` from the 5 s refresher (idle handle kept a deleted inode / `.fuse_hidden` in the share). |
 
 Supporting work already deployed (same arc): watcher `Change{Path,Removed}` with
 one-pass delete confirmation (15+ min → 21 s); `Stats()` cache (0.1.200); walk worker
@@ -216,6 +216,11 @@ delete both files via SMB
  +10.5 s  NAS-02 index dropped both (pending_deletions 2→0); final 741/741
 ```
 
+Re-run on 0.1.246 (after the handle-sweep fix, 20:47): write → NAS-02 index
+**12.8 s**, delete → NAS-02 dropped **4.7 s**, and the `.fuse_hidden…` inode the
+deleted file leaves on shfs disappeared at **+60 s** (serve handle idle TTL,
+swept by the 5 s refresher) — both nodes 741, pending 0/0, `shared_peers 1`.
+
 **Also found while verifying:** after the delete the Tower daemon still held an
 fd to the deleted file (`/proc/<pid>/fd → r123fix-…txt (deleted)`) and shfs
 showed it as `.fuse_hidden007e83e800000012` in the share root. Cause: the serve
@@ -265,16 +270,17 @@ index writes + apply + contention).
 
 ## 9. Current machine state (end of 2026-12-21)
 
-- **Tower** `192.168.18.36:55556`: 0.1.244, container running, 8 GiB cap
+- **Tower** `192.168.18.36:55556`: 0.1.246, container running, 8 GiB cap
   (`docker update`; host lacks swap limit support). TestSync active 741 files
   (r123.txt and the r123fix test file removed), Assets paused (1,061,322).
-- **NAS-02** `100.87.122.41:55556`: 0.1.244, TestSync active 741 (was stuck at
+- **NAS-02** `100.87.122.41:55556`: 0.1.246, TestSync active 741 (was stuck at
   741 with `startup_scanning=true` before 0.1.244; both nodes now advertise
   TestSync to each other), Assets paused. Never SSH into NAS-02 without explicit
   permission.
 - Both connected, TestSync shared both ways, pending 0/0. Last red CI run was
-  `1d691ed` (reverted `2b7fc2a`); `16ced62` was green at 20:28 (Test, Vet, Race,
-  Lint, Build, Publish) and deployed to both nodes at 20:30.
+  `1d691ed` (reverted `2b7fc2a`); `16ced62`, `247ebe3` and the docs commits were
+  green (Test, Vet, Race, Lint, Build, Publish) and deployed to both nodes
+  (0.1.244 at 20:30, 0.1.246 at 20:45).
 - Nothing running in the agent shell.
 
 ---
