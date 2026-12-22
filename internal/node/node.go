@@ -3478,7 +3478,15 @@ func (n *Node) RemoveConflict(folder, name string) error {
 	// events for the copy and its original file so the badge/attention
 	// stops flagging it.
 	if n.Events != nil {
-		orig := name[:strings.LastIndex(name, sync.ConflictSuffix)]
+		// ConflictOrigin, not a cut at the suffix: conflictName inserts the
+		// stamp BEFORE the extension ("dir/a.sync-conflict-...-1.dng"), and the
+		// open conflict event carries the ORIGINAL path "dir/a.dng" — cutting
+		// at ".sync-conflict" left "dir/a", which matched nothing, so resolving
+		// the copies cleared the files and left the 2 conflict events red.
+		orig, okOrigin := sync.ConflictOrigin(name)
+		if !okOrigin {
+			orig = name
+		}
 		_ = n.Events.ResolveCondition(folder, orig, events.CatConflict, "system")
 		_ = n.Events.ResolveCondition(folder, name, events.CatConflict, "system")
 	}
