@@ -2,6 +2,7 @@ package index
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -111,5 +112,44 @@ func TestStatsCacheHoldsForAReopenedIndexWithNoWrites(t *testing.T) {
 	}
 	if st2.Size != 10 {
 		t.Fatalf("Stats recomputed although nothing was written through the index: size %d, want the cached 10", st2.Size)
+	}
+}
+
+// TestStatsQueryIsCovering: the aggregate must never scan the TABLE — every
+// row carries the blocks blob, and a whole-table scan is what made it 35-56 s
+// on the live 1.06M-row index. Migration 2 -> 3 adds files_stats(deleted,
+// type, size, name) for exactly this; the plan must name it.
+func TestStatsQueryIsCovering(t *testing.T) {
+	ix, err := Open(filepath.Join(t.TempDir(), "data.db"), "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ix.Close() }()
+	var have int
+	if err := ix.db.QueryRow(`PRAGMA user_version`).Scan(&have); err != nil {
+		t.Fatal(err)
+	}
+	if have != 3 {
+		t.Fatalf("user_version %d, want 3", have)
+	}
+	rows, err := ix.db.Query("EXPLAIN QUERY PLAN "+statsQuery, "%sync-conflict%", "%sync-conflict%")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	plan := ""
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan += detail + "; "
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, "USING COVERING INDEX files_stats") {
+		t.Fatalf("Stats does not use the covering index: plan = %s", plan)
 	}
 }

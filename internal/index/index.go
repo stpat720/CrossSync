@@ -121,7 +121,7 @@ func (ix *Index) prepared(slot **sql.Stmt, query string) (*sql.Stmt, error) {
 // migrated forward and one written by a NEWER build is refused instead of being
 // silently mis-read. Two versions coexisting in a cluster is normal (0.1.103 and
 // 0.1.104 ran side by side during development), so the check is per-index.
-const schemaVersion = 2
+const schemaVersion = 3
 
 // migrations[i] upgrades user_version i to i+1.
 //
@@ -132,6 +132,16 @@ const schemaVersion = 2
 var migrations = []string{
 	"", // unused: migrations[v] upgrades v to v+1, so version 1 lives at index 1
 	`CREATE INDEX IF NOT EXISTS files_meta ON files(size, modified_s, modified_ns)`,
+	// 2 -> 3: covering index for the Stats aggregate (files, size, dirs,
+	// tombstones, conflict copies). The aggregate reads deleted, type, size
+	// and name of every row; without an index that is a scan of the whole
+	// TABLE, and every table row also carries the blocks blob. Measured live
+	// on the 1.06M-row Assets index (modernc SQLite): 35-56 s per call, and
+	// the 5 s status refresher recomputed it after every applied change —
+	// once per change-carrying pass, stalling the refresher and any first
+	// pass that starts through scanPassRemovals. With (deleted, type, size,
+	// name) in the index the scan is covering: no row, no blob.
+	`CREATE INDEX IF NOT EXISTS files_stats ON files(deleted, type, size, name)`,
 }
 
 const schema = `
@@ -390,14 +400,7 @@ func (ix *Index) Stats(conflictSubstr string) (Stats, error) {
 	ix.statsMu.Unlock()
 	var st Stats
 	like := "%" + conflictSubstr + "%"
-	err := ix.db.QueryRow(`SELECT
-		COALESCE(SUM(CASE WHEN deleted=0 AND type IN (0,2) THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN deleted=0 AND type IN (0,2) THEN size ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN deleted=0 AND type=1 THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN deleted=1 THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN deleted=0 AND name LIKE ? THEN 1 ELSE 0 END),0),
-		COALESCE(SUM(CASE WHEN deleted=0 AND name LIKE ? THEN size ELSE 0 END),0)
-		FROM files`, like, like).
+	err := ix.db.QueryRow(statsQuery, like, like).
 		Scan(&st.Files, &st.Size, &st.Directories, &st.Tombstones, &st.ConflictFiles, &st.ConflictBytes)
 	if err != nil {
 		return st, err
@@ -409,6 +412,19 @@ func (ix *Index) Stats(conflictSubstr string) (Stats, error) {
 	ix.statsMu.Unlock()
 	return st, nil
 }
+
+// statsQuery is the Stats aggregate. INDEXED BY files_stats (migration 2 -> 3):
+// a covering scan of the small (deleted, type, size, name) index instead of the
+// whole table with its blocks blobs — every column read here is in that index.
+// The plan is pinned by TestStatsQueryIsCovering.
+const statsQuery = `SELECT
+	COALESCE(SUM(CASE WHEN deleted=0 AND type IN (0,2) THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN deleted=0 AND type IN (0,2) THEN size ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN deleted=0 AND type=1 THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN deleted=1 THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN deleted=0 AND name LIKE ? THEN 1 ELSE 0 END),0),
+	COALESCE(SUM(CASE WHEN deleted=0 AND name LIKE ? THEN size ELSE 0 END),0)
+	FROM files INDEXED BY files_stats`
 
 // statsCacheTTL bounds how stale an UNCHANGED aggregate may be. Any write to the
 // files table invalidates it immediately (statsWrites), so this only limits how
