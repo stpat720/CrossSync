@@ -2777,10 +2777,17 @@ func (n *Node) confirmDeletionsSoon(f *Folder) {
 		// sees the same filesystem state a fresh observer would.
 		time.Sleep(2 * time.Second)
 		f.followUpScheduled.Store(false)
-		if _, err := n.ScanFolder(f.Cfg.ID); err != nil && !errors.Is(err, ErrScanBusy) {
+		applied, err := n.ScanFolder(f.Cfg.ID)
+		if err != nil && !errors.Is(err, ErrScanBusy) {
 			// Busy means a walk is already running: it will confirm the
 			// deletions itself, so there is nothing to report.
 			n.Logf("folder %s: confirmation pass: %v", f.Cfg.ID, err)
+			return
+		}
+		// The confirmed deletions are a change the peer should hear about now,
+		// not on the next 10 s tick (same gap as the settle follow-up).
+		if err == nil && applied > 0 {
+			n.watchKickSync()
 		}
 	}()
 }
@@ -2904,7 +2911,15 @@ func (n *Node) scheduleSettleFollowUp(f *Folder, scope []string) {
 		if f.Paused() {
 			return
 		}
-		_, _ = n.ScanFolderPaths(f.Cfg.ID, names)
+		applied, err := n.ScanFolderPaths(f.Cfg.ID, names)
+		// This pass is usually the one that promotes a freshly saved file (the
+		// settle gate held it on the first). Without a kick its change waits for
+		// the next 10 s sync tick: measured live on the pair, a fresh SMB save
+		// was indexed at 11.8 s and reached the peer at 21.3 s instead of
+		// ~12-13 s (the direct watcher pass kicks; this follow-up did not).
+		if err == nil && applied > 0 {
+			n.watchKickSync()
+		}
 	})
 }
 
