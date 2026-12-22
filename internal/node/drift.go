@@ -163,18 +163,30 @@ func (n *Node) FolderDrift(id string) (missing, unknown int) {
 	return int(f.driftMissing.Load()), int(f.driftUnknown.Load())
 }
 
-// recordDrift raises one warning per folder when a drift check finds a
-// disagreement, and clears it when the next check is clean. The message names the
-// sample so the operator has somewhere to start looking.
-func (n *Node) recordDrift(rep DriftReport) {
+// RecordDrift raises one warning per folder when a drift check finds a
+// disagreement, and clears it when the next check is clean. The message names
+// the sample so the operator has somewhere to start looking.
+//
+// ONE open event per folder, always the latest observation: a check that finds
+// drift first auto-resolves every earlier open "index and disk disagree" record,
+// then writes its own. Before this, every 24 h check (and every boot) appended
+// another open record and none was ever cleared by a later dirty check, so
+// Tower's Assets folder carried 64 open copies of a condition that the manual
+// check had already shown gone ("drift 0/0") — the attention list read as 64
+// problems when there was one (or, by then, none). Callers: the maintenance
+// check AND the manual "Check index vs disk" endpoint, which used to update the
+// counters without touching the events at all.
+func (n *Node) RecordDrift(rep DriftReport) {
 	if n.Events == nil {
 		return
 	}
 	total := rep.MissingCount + rep.UnknownCount
+	// Whatever the outcome, the previous observation is superseded: a clean
+	// check clears the condition, a dirty one replaces it with today's text.
+	if _, rerr := n.Events.ResolveAutoReasonPrefix(rep.Folder, events.CatSystem, "index and disk disagree", "drift check"); rerr != nil {
+		n.Logf("folder %s: clear drift warning: %v", rep.Folder, rerr)
+	}
 	if total == 0 {
-		if _, rerr := n.Events.ResolveAutoReasonPrefix(rep.Folder, events.CatSystem, "index and disk disagree", "drift check"); rerr != nil {
-			n.Logf("folder %s: clear drift warning: %v", rep.Folder, rerr)
-		}
 		return
 	}
 	detail := ""

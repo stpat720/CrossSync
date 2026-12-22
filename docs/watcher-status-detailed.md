@@ -498,9 +498,59 @@ for them), but the refresher itself is busy that long.
       stat. `StartFolderWatches`/`startup_scanning` wait for it.
       (`f40bf84` moved addTree to walkfd, neutral.)
 
+
+### Design note (2026-12-22) — RAM scales with folder size: the peer views live in memory
+
+From the first unpause of Assets (1.06M entries, 0.1.270), measured by
+`crosssync_process_resident_memory_bytes`:
+
+- Tower: 205 MB idle → **7.98 GB** during the first index exchange (container
+  limit 8 GiB — cgroup OOM-killed at 8.27 GB on 0.1.267 before the exchange
+  streamed frame-by-frame, `4ca7989`; on 0.1.270 it survived the exchange but
+  sat pinned at the cap afterwards: `/api/status` and even a pause POST timed
+  out until the container was restarted by hand).
+- NAS-02 (uncapped): 399 MB idle → **11.07 GB** and stayed there while paused.
+
+The memory is the **in-memory peer index view**: `sync.Engine.peers`
+(`map[uint64]map[string]*index.FileInfo`) — one cloned `FileInfo` per entry per
+peer: name string, block-hash slice (`[][]byte`, one allocation per block plus
+its 24-byte slice header), and a version vector stored as a **Go map per
+entry**. ~8–11 GB for 1.06M entries => **RAM grows linearly with folder size
+(x peers)**; views are never persisted (a full exchange rebuilds them on every
+restart, which is also why each restart re-pays the exchange).
+
+So: 8 GiB is not "a bit low", it is below what a 1.06M-entry folder needs
+(11 GB observed on the uncapped node). Options, in order:
+
+1. Compact the view: block hashes as one flat `[]byte` per file (kills the
+   per-block allocation + slice header: ~32 B/block instead of ~56-72), and a
+   non-map version vector (1-2 slots inline). Estimate 3-5x smaller.
+2. Do not keep `Blocks` for a view at all if `identicalContent` can be answered
+   from a single content hash; or keep a bounded LRU of views and degrade the
+   upload figure to "unknown" beyond it.
+3. Spill views to disk (per-peer table) — trades RAM for the SQLite read path.
+4. Operational stop-gap only: raise the container cap (host has ~26 GB free of
+   32 GB) and set `GOMEMLIMIT` below the cgroup limit so Go GCs hard instead of
+   being OOM-killed by the cgroup.
+
+Not fixed yet — design work for the next phase.
+
 ### Step 5: hygiene
 - [ ] Remove testdata conflict trees (both nodes). `.BvMUBI` partial: removed by
       the operator (was root:root 0600, unreadable to the uid-99 daemon).
+      These nested `testdata.sync-conflict-.../...sync-conflict-...` **directories**
+      are what keeps NAS-02 at "5 pending downloads" that never resolve: the
+      path is too long to `mkdir` there (90 open `unsynced` events since
+      Dec 4, 5 per day — all the same 5 paths), and the round sits at 76/81.
+      They only exist in Tower's index (the source); removing them on Tower is
+      what closes the round.
+- [x] Stale attention events are auto-resolved: `RecordDrift` now supersedes
+      (auto-resolves) the folder's previous "index and disk disagree" record
+      before writing its own, and the manual "Check index vs disk" endpoint
+      (`handleDrift`) records too — it used to update the counters only, so
+      64 open drift events from Nov 27–Dec 22 stayed on Tower's Assets folder
+      while `drift 0/0` said the condition was gone. Test
+      `TestDriftRecorderKeepsOneOpenEventAndClearsItWhenClean`.
 - [x] Conflict count = files only; drift uses scanner exclusions
       (`218b35c`, 0.1.263): conflict copies count `type IN (0,2)`; `CheckDrift`
       applies the include gate (the scanner's other exclusion); unreadable

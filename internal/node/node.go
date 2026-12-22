@@ -1909,7 +1909,7 @@ func (n *Node) RunMaintenance() (int, error) {
 		if rep, derr := n.CheckDrift(id); derr != nil {
 			n.Logf("folder %s: drift check: %v", id, derr)
 		} else {
-			n.recordDrift(rep)
+			n.RecordDrift(rep)
 		}
 	}
 	return total, nil

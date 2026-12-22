@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="crosssync-ui-version" content="0.1.12">
+<meta name="crosssync-ui-version" content="0.1.13">
 <title>CrossSync</title>
 <style>
   /* Dark theme (default): neutral grey with a clear brightness hierarchy.
@@ -65,8 +65,14 @@
   .frow .fpeers { color:var(--accent); font-size:11px; margin-top:2px; }
   .frow .cell { font-size:12px; color:var(--dim); }
   .frow .cell b { color:var(--text); font-size:13px; }
-  .frow .pend.warn b { color:var(--warn); }
-  .frow .pend.done b { color:var(--ok); }
+  /* Per-count colouring only: every count line carries its own ok/warn class
+     (.cnt.ok = zero = good, .cnt.warn = nonzero = needs attention). A rule
+     keyed on the CELL (.frow .pend.warn b / .pend.done b) overflowed onto
+     every <b> inside the cell: with pending downloads >0 the whole column
+     went amber, "Held: 0" included, while on a node with no pending the
+     nonzero Conflicts number came out green. */
+  .cnt.ok { color:var(--ok); }
+  .cnt.ok b { color:var(--ok); }
   .fmenu { position:relative; }
   .fmenu .menu { display:none; position:absolute; right:0; top:100%; background:var(--panel2);
     border:1px solid var(--line); border-radius:8px; min-width:170px; z-index:20; box-shadow:0 6px 20px #0008; }
@@ -773,7 +779,7 @@ function pendingCell(f) {
     return `<div class="cnt" data-tip="The download count cannot be known right now, so it is not shown rather than guessed. Reason: ${esc(f.pending_reason||'unknown')}">Pending: <b>awaiting sync</b></div>`;
   }
   const up = upKnown && (f.pending_up||0);
-  const cnt = `<div class="cnt ${((f.pending_files||0)||up)?"warn":""}" data-tip="Files to download from peers (↓)${upKnown ? " · files peers need from this server (↑)" : " · the upload count is withheld until this index has been sent to the peer"}. Deletions are NOT counted here: they are shown separately as Deleting.">`;
+  const cnt = `<div class="cnt ${((f.pending_files||0)||up)?"warn":"ok"}" data-tip="Files to download from peers (↓)${upKnown ? " · files peers need from this server (↑)" : " · the upload count is withheld until this index has been sent to the peer"}. Deletions are NOT counted here: they are shown separately as Deleting.">`;
   const age = f.pending_as_of
     ? ` <span class="muted" data-tip="The peer-index exchange these counts are based on. While a round is running this is when that round started, so a number here is a lower bound, never a guess.">&middot; as of ${fmtTime(f.pending_as_of)}</span>`
     : "";
@@ -793,19 +799,18 @@ function renderFolders() {
     d.className = "frow";
     d.dataset.id = f.id;
     if (expandedFolder === f.id) d.classList.add("selected");
-    const pendClass = (f.pending_files||0) ? "warn" : "done";
     d.innerHTML = `
       <div class="cell" data-tip="Folder name, unique sync id and share path. Click the row for the file list.">
         <div class="fname">${esc(f.name || f.id)}</div><div class="fid">${esc(f.id)}</div><div class="fpath">${esc(f.path)}</div>
         <div class="fpeers" data-tip="Peers this folder syncs with. Empty = all configured peers.">${f.peers_all ? "⇄ all peers" : "⇄ " + (f.peer_names||[]).join(", ")}${dirBadge(f)}${f.paused ? ` <span class="tag warn" data-tip="Paused on THIS server: no scanning and no sync with any peer. Peers see the folder as not shared until you resume. Files are untouched.">⏸ paused</span>` : ""}${f.not_shared ? ` <span class="tag warn" data-tip="No configured peer has this folder (or it is scoped to peers that never added it). The other server(s) must add it with the same id.">⚠ not shared</span>` : ""}</div></div>
-      <div class="cell" data-tip="Indexed files, folders and total size. These describe the LAST completed scan, not this instant: changes another machine makes over SMB only reach the index when a walk runs (scan.full_interval / scan.full_max, 3m/15m by default)."><b>${fileCount(f)}</b><br>${fmtBytes(f.size)}${(() => { const sc = scanOf(f.id); if (!sc || sc.running || !sc.finished) return ""; return ` <span class="muted" data-tip="How old this observation is. Much older than the scan interval means the counts may lag the disk.">&middot; as of ${fmtTime(sc.finished)}</span>`; })()}</div>
-      <div class="cell pend ${pendClass}" data-tip="Files needing attention per category. Pending = files to download from peers (↓) / files peers need from this server (↑). Live scan progress appears under it.">
+      <div class="cell" data-tip="Indexed files, folders and total size. These describe the LAST completed scan, not this instant: changes over SMB are picked up by the folder watcher within seconds; the full walk is a daily backstop (scan.full_interval / scan.full_max, 24h by default)."><b>${fileCount(f)}</b><br>${fmtBytes(f.size)}${(() => { const sc = scanOf(f.id); if (!sc || sc.running || !sc.finished) return ""; return ` <span class="muted" data-tip="How old this observation is. Much older than the scan interval means the counts may lag the disk.">&middot; as of ${fmtTime(sc.finished)}</span>`; })()}</div>
+      <div class="cell pend" data-tip="Files needing attention per category. Pending = files to download from peers (↓) / files peers need from this server (↑). Live scan progress appears under it.">
         ${pendingCell(f)}
         
         ${(f.pending_deletions||0) ? `<div class="cnt warn" data-tip="Local files a peer deleted that this server must still remove. This is deletion work, not transfer work: nothing is uploaded or downloaded for them, which is why Pending can read 0/0 while this is non-zero.">Deleting: <b>${f.pending_deletions}</b></div>` : ""}
-        <div class="cnt ${(f.conflict_files||0)?"warn":""}">Conflicts: <b>${f.conflict_files||0}</b></div>
-        <div class="cnt ${(f.open_events||0)?"warn":""}">Events: <b>${f.open_events||0}</b></div>
-        <div class="cnt ${(f.hold && f.hold.count)?"warn":""}" data-tip="Copies an over-threshold deletion parked in .sfx-hold instead of unlinking. Restore or delete them from the folder detail.">Held: <b>${(f.hold && f.hold.count)||0}</b></div>
+        <div class="cnt ${(f.conflict_files||0)?"warn":"ok"}">Conflicts: <b>${f.conflict_files||0}</b></div>
+        <div class="cnt ${(f.open_events||0)?"warn":"ok"}">Events: <b>${f.open_events||0}</b></div>
+        <div class="cnt ${(f.hold && f.hold.count)?"warn":"ok"}" data-tip="Copies an over-threshold deletion parked in .sfx-hold instead of unlinking. Restore or delete them from the folder detail.">Held: <b>${(f.hold && f.hold.count)||0}</b></div>
                 ${(f.drift_missing||f.drift_unknown) ? `<div class="cnt warn" data-tip="The last drift check found entries that exist in only one place. Run Check index vs disk from the folder menu to see them.">Drift: <b>${f.drift_missing||0}/${f.drift_unknown||0}</b></div>` : ""}
 ${(f.ignored_bytes||0) > 0 ? `<div class="cnt" data-tip="Bytes on this share that the index deliberately ignores: FUSE/SMB bookkeeping names (.fuse_hidden, .smbdelete, .nfs) and CrossSync's own .sfx-* areas. They are not data and are never synced, but they do occupy the disk. Deleting a file another process still holds open leaves its bytes here until that handle closes.">Ignored: <b>${fmtBytes(f.ignored_bytes)}</b></div>` : ""}
         <div class="scanprog" data-scan="${esc(f.id)}"></div></div>
@@ -896,10 +901,10 @@ function mountDetail() {
   d.innerHTML = `<div class="dtoolbar">
       <span style="font-size:12px;color:var(--dim)"><b style="color:var(--text)">${esc(f.name || f.id)}</b> <span class="mono">${esc(f.id)}</span> — files needing attention</span>
       <input id="fsearch" placeholder="search path…" style="flex:1;min-width:140px" value="${esc(dFilter.search)}">
-      <label style="font-size:12px" data-tip="Files still to be downloaded from a peer"><input type="checkbox" id="dDown" ${dFilter.down?"checked":""}> ↓ download</label>
-      <label style="font-size:12px" data-tip="Files at least one peer needs from this server"><input type="checkbox" id="dUp" ${dFilter.up?"checked":""}> ↑ upload</label>
-      <label style="font-size:12px" data-tip=".sync-conflict copies, with delete buttons to resolve them"><input type="checkbox" id="dConflicts" ${dFilter.conflicts?"checked":""}> conflicts</label>
-      <label style="font-size:12px" data-tip="Files with open warning/error events (conflict, unsynced, error…)"><input type="checkbox" id="dEvents" ${dFilter.events?"checked":""}> events</label>
+      <label style="font-size:12px" data-tip="Files still to be downloaded from a peer"><input type="checkbox" id="fDown" ${dFilter.down?"checked":""}> ↓ download</label>
+      <label style="font-size:12px" data-tip="Files at least one peer needs from this server"><input type="checkbox" id="fUp" ${dFilter.up?"checked":""}> ↑ upload</label>
+      <label style="font-size:12px" data-tip=".sync-conflict copies, with delete buttons to resolve them"><input type="checkbox" id="fConflicts" ${dFilter.conflicts?"checked":""}> conflicts</label>
+      <label style="font-size:12px" data-tip="Files with open warning/error events (conflict, unsynced, error…)"><input type="checkbox" id="fEvents" ${dFilter.events?"checked":""}> events</label>
       <button class="small ghost" data-rescan="${esc(f.id)}">Rescan</button>
       <button class="small ghost" data-sync="${esc(f.id)}">Sync now</button>
       <button class="small ghost" data-versions="${esc(f.id)}" data-tip="Browse archived versions in .sfx-versions and restore one">versions</button>
@@ -2509,13 +2514,13 @@ document.addEventListener("click", async (ev) => {
     toggleDetail(row.dataset.id);
   }
 });
-// Folder-detail controls (fsearch/dDown/dUp/dConflicts/dEvents) are created
+// Folder-detail controls (fsearch/fDown/fUp/fConflicts/fEvents) are created
 // dynamically when a folder row is expanded, so listen by delegation.
 document.addEventListener("change", (ev) => {
-  if (ev.target.id === "dDown") { dFilter.down = ev.target.checked; loadFiles(expandedFolder); }
-  if (ev.target.id === "dUp") { dFilter.up = ev.target.checked; loadFiles(expandedFolder); }
-  if (ev.target.id === "dConflicts") { dFilter.conflicts = ev.target.checked; loadFiles(expandedFolder); }
-  if (ev.target.id === "dEvents") { dFilter.events = ev.target.checked; loadFiles(expandedFolder); }
+  if (ev.target.id === "fDown") { dFilter.down = ev.target.checked; loadFiles(expandedFolder); }
+  if (ev.target.id === "fUp") { dFilter.up = ev.target.checked; loadFiles(expandedFolder); }
+  if (ev.target.id === "fConflicts") { dFilter.conflicts = ev.target.checked; loadFiles(expandedFolder); }
+  if (ev.target.id === "fEvents") { dFilter.events = ev.target.checked; loadFiles(expandedFolder); }
   if (ev.target.id === "folderSel") { dFolder = ev.target.value; loadEvents(); }
   if (ev.target.id === "peerSel") { dPeerName = ev.target.value; loadEvents(); }
 });

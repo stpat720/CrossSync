@@ -726,6 +726,11 @@ func (s *Service) handleDrift(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, statusFor(err), err)
 		return
 	}
+	// A manual check is an observation like the maintenance one: it must move the
+	// open "index and disk disagree" event with it, or a clean manual check
+	// leaves the old open warning behind (measured: 64 of them on Tower's Assets
+	// folder, drift 0/0 in the counters, none of it true any more).
+	s.n.RecordDrift(rep)
 	writeJSON(w, http.StatusOK, rep)
 }
 
