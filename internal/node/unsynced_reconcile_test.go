@@ -21,7 +21,8 @@ import (
 //     kept),
 //   - outstanding.txt: genuinely still to pull (the peer refuses blocks
 //     while it writes) -> stays open,
-//   - ghost.txt: not a live local entry at all -> stays open.
+//   - ghost.txt: not a live local entry at all -> stays open (the reason is a
+//     temporary failure, not a permanent one).
 //
 // It also pins the straggler case: a path that is absent from the index
 // because its converged-delete tombstone was already pruned, carrying a

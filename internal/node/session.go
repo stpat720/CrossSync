@@ -1882,16 +1882,30 @@ func (n *Node) reconcileUnsynced(id string) {
 			continue
 		}
 		// The path is not in our index. A peer-confirmed "no such file" settles
-		// it; so does a TOMBSTONE in an authoritative peer view. A failed mkdir
+		// it; so does "no peer view holds it live any more". A failed mkdir
 		// never produced a local entry in the first place (the nested
 		// testdata.sync-conflict-... directories NAS-02 could not create: file
-		// name too long), so Get finds nothing; once the source node deletes
-		// and tombstones the path there is nothing left to apply and the
-		// "cannot apply" event has outlived its condition. Mere absence from
-		// the view is NOT enough — a path the peer never had (ghost.txt) looks
-		// the same and must stay open.
-		if !ok && !peerConfirmedGone(reasons[p]) && !f.Engine.PeerTombstoned(p) {
-			continue
+		// name too long), so Get finds nothing; once the source deletes the
+		// path there is nothing left to apply and the "cannot apply" event has
+		// outlived its condition. A tombstone is NOT what we wait for: Tower
+		// prunes tombstones as soon as every peer's delta marker passes them
+		// (crosssync_folder_tombstones = 0 right after the first completed
+		// round), so the evidence is gone before this runs. With no
+		// authoritative peer view at all we cannot tell "gone everywhere" from
+		// "not asked yet", and the event stays open.
+		// Only a PERMANENT local failure (ENAMETOOLONG: a path that can never
+		// be created here) is relaxed by the view check. A path that merely
+		// failed to apply (locked, disk full, ...) stays open: it may still be
+		// owed later, and the ghost/stuck case is pinned by
+		// TestSyncRoundAutoResolvesConvergedUnsyncedEvents and
+		// TestPeerUnsyncedStatePropagates.
+		if !ok && !peerConfirmedGone(reasons[p]) {
+			if !permanentlyUncreatable(reasons[p]) {
+				continue
+			}
+			if live, have := f.Engine.PeerHoldsLive(p); !have || live {
+				continue
+			}
 		}
 		if err := n.Events.ResolveAutoCondition(id, p, events.CatUnsynced, "system"); err != nil {
 			n.Logf("folder %s: resolve unsynced %s: %v", id, p, err)
@@ -1905,6 +1919,14 @@ func (n *Node) reconcileUnsynced(id string) {
 		delete(n.problems, key)
 		n.probMu.Unlock()
 	}
+}
+
+// permanentlyUncreatable reports whether an unsynced reason is a local failure
+// that can never succeed: a path longer than PATH_MAX (ENAMETOOLONG, "file name
+// too long"). Such a path is never indexed here; once no peer view holds it
+// live any more, the "cannot apply" event has outlived its condition.
+func permanentlyUncreatable(reason string) bool {
+	return strings.Contains(reason, "file name too long") || strings.Contains(reason, "ENAMETOOLONG")
 }
 
 // peerConfirmedGone reports whether an unsynced reason is the peer's own

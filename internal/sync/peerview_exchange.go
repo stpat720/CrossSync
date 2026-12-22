@@ -88,24 +88,29 @@ func (e *Engine) NoteIndexSent(peerID uint64, maxSeq int64) {
 	}
 }
 
-// PeerTombstoned reports whether an authoritative (not mid-exchange) peer view
-// holds a TOMBSTONE for name — the source node deleted the path.
+// PeerHoldsLive reports whether any authoritative (not mid-exchange) peer view
+// still holds a LIVE entry for name, and whether any authoritative view exists
+// at all.
 //
-// A path whose mkdir failed on this node (nested testdata.sync-conflict-...
-// directories, ENAMETOOLONG) was never indexed here. Once the source deletes
-// and tombstones it, an open "unsynced" event for that path is stale; the
-// tombstone in the view is the proof (see reconcileUnsynced). Mere ABSENCE from
-// the view is not proof — a path the peer never had looks the same, so that
-// case stays open.
-func (e *Engine) PeerTombstoned(name string) bool {
+// An "unsynced" event for a path that is absent from our own index (a mkdir
+// that failed here — the nested testdata.sync-conflict-... directories,
+// ENAMETOOLONG — never produced a local entry) has nothing left to apply once
+// no peer view holds the path live any more: the source deleted it and its
+// tombstone may already be PRUNED (Tower prunes tombstones as soon as every
+// peer's delta marker passes them, measured right after the first completed
+// round: crosssync_folder_tombstones = 0), so "was tombstoned" is not evidence
+// we can rely on. With no view at all we cannot tell "gone everywhere" from
+// "not asked yet", and the caller keeps the event open (have == false).
+func (e *Engine) PeerHoldsLive(name string) (live, haveViews bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for _, view := range e.authoritativeViewsLocked() {
-		if pf, ok := view[name]; ok && pf.Deleted {
-			return true
+	views := e.authoritativeViewsLocked()
+	for _, view := range views {
+		if pf, ok := view[name]; ok && !pf.Deleted {
+			return true, true
 		}
 	}
-	return false
+	return false, len(views) > 0
 }
 
 // PeerViewsPending reports whether any stored peer view is a partial snapshot.

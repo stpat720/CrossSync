@@ -8,14 +8,16 @@ import (
 	"crosssync/internal/index"
 )
 
-// TestUnsyncedEventAutoResolvesWhenThePeerTombstonesThePath: a path whose
+// TestUnsyncedEventAutoResolvesWhenThePeerNoLongerHoldsThePath: a path whose
 // mkdir failed on this node (ENAMETOOLONG: the nested testdata.sync-conflict
 // directories) was never indexed here, so it is absent from our index. Once
-// the source node deletes and tombstones it, no peer view holds it live any
+// the source node deletes it, no authoritative peer view holds it live any
 // more — the "cannot apply" event has outlived its condition and must resolve
-// itself. Before this, the only absent-path exit was a peer-confirmed "no such
+// itself. The source's tombstone is NOT required (and in practice is already
+// pruned: Tower prunes tombstones as soon as every peer's delta marker passes
+// them). Before this, the only absent-path exit was a peer-confirmed "no such
 // file", so the 5 events stayed open (and the attention badge red) forever.
-func TestUnsyncedEventAutoResolvesWhenThePeerTombstonesThePath(t *testing.T) {
+func TestUnsyncedEventAutoResolvesWhenThePeerNoLongerHoldsThePath(t *testing.T) {
 	root := t.TempDir()
 	n := chunkTestNode(t, 1, "a", root, t.TempDir())
 	f := n.Folders["data"]
@@ -45,8 +47,9 @@ func TestUnsyncedEventAutoResolvesWhenThePeerTombstonesThePath(t *testing.T) {
 		t.Fatalf("while the peer still holds the path live: %d open unsynced events, want 1", got)
 	}
 
-	// The source deletes the directory and tombstones it.
+	// The source deletes the directory; its tombstone is pruned before we look.
 	f.Engine.SetPeerIndex(2, []*index.FileInfo{{Name: p, Type: index.TypeDirectory, Deleted: true}}, true)
+	f.Engine.SetPeerIndex(2, []*index.FileInfo{}, false) // tombstone gone: view no longer lists it
 
 	n.reconcileUnsynced("data")
 	if got := openUnsynced(); got != 0 {
