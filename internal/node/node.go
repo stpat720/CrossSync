@@ -3497,7 +3497,8 @@ func (n *Node) scanAll(firstPass bool) error {
 					return
 				}
 			}
-			if _, err := n.ScanFolder(id); err != nil {
+			applied, err := n.ScanFolder(id)
+			if err != nil {
 				// A pause that landed mid-pass is the same deliberate stop: the
 				// pass applied nothing and the first pass after the resume
 				// catches up, so it is not a scan failure. Busy means another
@@ -3508,6 +3509,15 @@ func (n *Node) scanAll(firstPass bool) error {
 					return
 				}
 				n.Logf("scan of folder %s failed: %v", id, err)
+				return
+			}
+			// A walk that applied something — the startup catch-up after a
+			// restart, or a safety walk finding an event nobody reported — is a
+			// change the peer should hear about now, not at the next 10 s tick.
+			// Measured live: after a restart the startup walk indexed a file
+			// 0.8 s after the daemon was up and the peer got it 10.9 s later.
+			if applied > 0 {
+				n.watchKickSync()
 			}
 		}(id, firstPass)
 	}

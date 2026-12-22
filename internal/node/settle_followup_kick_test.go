@@ -56,3 +56,37 @@ func TestSettleFollowUpPassKicksSync(t *testing.T) {
 		t.Fatalf("index holds %d files after the follow-up, want 1", got)
 	}
 }
+
+// A full walk that applied changes — the startup catch-up after a restart, or
+// the safety walk finding an event nobody reported — must kick a sync round too,
+// or the change waits for the next 10 s tick (measured live: the startup walk
+// indexed a file 0.8 s after the daemon came up and the peer got it 10.9 s
+// later).
+func TestScanAllKicksWhenItAppliesChanges(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "missed.txt"), []byte("event nobody reported"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	n := newRegistryNode(t, map[string]string{"data": root})
+	kicks := make(chan struct{}, 4)
+	n.SetWatcherKick(func() { kicks <- struct{}{} })
+
+	if err := n.ScanAll(); err != nil {
+		t.Fatalf("ScanAll: %v", err)
+	}
+	select {
+	case <-kicks:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a walk that applied a change did not kick a sync round: the change waits for the next tick")
+	}
+
+	// A walk that finds nothing must not kick.
+	if err := n.ScanAll(); err != nil {
+		t.Fatalf("second ScanAll: %v", err)
+	}
+	select {
+	case <-kicks:
+		t.Fatal("a walk that applied nothing kicked a sync round")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
