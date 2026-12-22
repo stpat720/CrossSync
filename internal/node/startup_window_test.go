@@ -141,11 +141,18 @@ func TestDirectoryCreatedAndPopulatedInOneGoIsNotMissed(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	st := n.scanSnapshot("data")
-	if st.Started != 0 || st.Running {
-		t.Fatalf("a full walk ran (started=%d running=%v): the burst must be caught by the watcher path", st.Started, st.Running)
+	// The batch is written to the index just before the pass ends and records
+	// itself: the files can be visible a moment before Scoped.Passes moves.
+	// Wait for the accounting instead of reading it once (CI flake 12:46 on a
+	// run of identical code: files indexed, Scoped.Passes still 0).
+	deadline = time.Now().Add(5 * time.Second)
+	for n.scanSnapshot("data").Scoped.Passes == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("files were indexed with no scoped pass: they did not come through the watcher")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	if st.Scoped.Passes == 0 {
-		t.Fatal("files were indexed with no scoped pass: they did not come through the watcher")
+	if st := n.scanSnapshot("data"); st.Started != 0 || st.Running {
+		t.Fatalf("a full walk ran (started=%d running=%v): the burst must be caught by the watcher path", st.Started, st.Running)
 	}
 }
