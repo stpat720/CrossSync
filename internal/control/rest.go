@@ -718,8 +718,11 @@ func statusFor(err error) int {
 	}
 }
 
-// handleDrift answers where the index and the disk disagree. Read-only: it walks
-// and compares, and changes nothing.
+// handleDrift answers where the index and the disk disagree: it walks and
+// compares the share against the index and changes NO file or index entry. It
+// does record the observation (RecordDrift) so the open "index and disk
+// disagree" attention event follows the latest check — cleared when clean,
+// replaced when dirty.
 func (s *Service) handleDrift(w http.ResponseWriter, r *http.Request) {
 	rep, err := s.n.CheckDrift(r.PathValue("id"))
 	if err != nil {
