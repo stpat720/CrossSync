@@ -20,10 +20,10 @@ files with a sync delay they don't notice — a save on one node appears on the 
 | D | An indexed change is offered to the peer and arrives on node B within seconds | **verified** — full loop both ways: fresh save 12.7 s, old-mtime file 2.0 s, NAS-02→Tower edit 1.3 s (§3 rung 1234, §6) |
 | E | A full scan is a scheduled backstop (e.g. daily), not a near-continuous loop | not started |
 | F | A full scan's CPU cost is fixed (profiled), not ~440 µs/entry | not started (profiler shipped) |
-| G | Startup has no blind window: writes during restart/first pass are still indexed | partial (ordering fixed; §7) |
+| G | Startup has no blind window: writes during restart/first pass are still indexed | **verified** — boot order pinned by test; live `/api/restart` write indexed 0.8 s after daemon start, peer +0.1 s (§7) |
 
-Criterion D is the current blocker. Everything before it is verified with measurements
-on Tower; everything after is queued.
+Criteria D and G are now verified live (rungs 123, 1234 and the startup window);
+E and F are queued, and C carried a single unreproduced outlier (§3 rung 1234).
 
 ---
 
@@ -171,6 +171,8 @@ the 60 s idle TTL has closed the handle (testing tool only).
 | `16ced62` | 0.1.244 | **Owed first pass is not "busy"** — `Node.FirstPassServing` gates `RequestRescan`/`FolderSync`/rescan endpoint; `scanAll(false)` skips only folders actually served; resume reinstalls the watcher (§6). |
 | `247ebe3` | 0.1.246 | **Serve handle idle sweep** — `serveHandleCache.sweep` from the 5 s refresher (idle handle kept a deleted inode / `.fuse_hidden` in the share). |
 | `506365a` | 0.1.248 | **Follow-up passes kick a sync round** — the settle follow-up and the deletion-confirmation pass no longer leave their change for the next 10 s tick (fresh save → peer 21.3 s → 12.7 s). |
+| `2b525ef` | 0.1.250 | **Startup-window tests** — `startWatchersAndFirstPass` extracted and pinned (`TestBootOrderInstallsWatchersBeforeTheFirstPass`), write-during-first-pass and dir-created+populated-one-go tests. |
+| `bab7df4` | 0.1.251 | **A walk that applied changes kicks a sync round** — startup/safety walk no longer waits for the 10 s tick (restart-write peer hop 10.9 s → 0.1 s). |
 
 Supporting work already deployed (same arc): watcher `Change{Path,Removed}` with
 one-pass delete confirmation (15+ min → 21 s); `Stats()` cache (0.1.200); walk worker
@@ -266,12 +268,21 @@ pair kept the last served files open indefinitely. Fixed in `247ebe3`
 
 ## 7. Known gaps (not yet fixed)
 
-1. **Directory created and populated in the same second is missed.** Watch is added on
-   the CREATE event; files written before the watch is installed produce no events
-   (`r12test` + 5 files at 13:16:10 → no scoped pass; index stayed 741).
-   Fix idea: on a new-directory event, scan it as well as watch it.
-2. **Startup window** — covered for the first pass by the ordering fix; needs a test:
-   write at `docker restart` time, require indexing without a second event.
+1. ~~**Directory created and populated in the same second is missed.**~~ **Verified
+   caught (0.1.250–0.251):** the CREATE event for the directory adds its watch and
+   puts the directory path in the batch, so the scoped pass walks it
+   (`TestDirectoryCreatedAndPopulatedInOneGoIsNotMissed`; live: dir + 4 files
+   written in one go → Tower index 1.5 s, NAS-02 8.0 s, no walk). The 13:16
+   observation was a real miss under the 0.1.240 build; it does not reproduce.
+2. ~~**Startup window**~~ **Verified (0.1.250–0.251):** boot order pinned by
+   `TestBootOrderInstallsWatchersBeforeTheFirstPass` (fails with the order
+   swapped) and `TestWriteDuringFirstPassIsIndexedByTheWatcher`; live
+   `POST /api/restart` on Tower with a write at +0.43 s: the old daemon went
+   away before indexing it, the new one indexed it 0.8 s after "daemon started"
+   with NO second event (Tower +45.9 s, NAS-02 +46.0 s after the write — the
+   42 s in between is the restart itself, dominated by opening the 1M-row
+   Assets index). The startup walk's applied change now kicks a sync round
+   (`bab7df4`, 0.1.251) — before that the peer waited 10.9 s for the tick.
 3. **Walk CPU cost** ~440 µs/entry in our process. Profiler endpoint exists; a profile
    has never been captured.
 4. **Full-scan cadence** duration-driven (~50% duty on 1.17M entries). Should be a
@@ -304,10 +315,10 @@ index writes + apply + contention).
 
 ## 9. Current machine state (end of 2026-12-21)
 
-- **Tower** `192.168.18.36:55556`: 0.1.248, container running, 8 GiB cap
+- **Tower** `192.168.18.36:55556`: 0.1.251, container running, 8 GiB cap
   (`docker update`; host lacks swap limit support). TestSync active 741 files
   (all r123x test files removed; no `testdata` dir left), Assets paused (1,061,322).
-- **NAS-02** `100.87.122.41:55556`: 0.1.248, TestSync active 741 (was stuck at
+- **NAS-02** `100.87.122.41:55556`: 0.1.251, TestSync active 741 (was stuck at
   741 with `startup_scanning=true` before 0.1.244; both nodes now advertise
   TestSync to each other), Assets paused. Never SSH into NAS-02 without explicit
   permission.
@@ -341,10 +352,16 @@ index writes + apply + contention).
 - [x] Fixed the gap found here: follow-up passes now kick a sync round
       (`506365a`, 0.1.248).
 
-### Step 3: startup-window gaps
-- [ ] Write during `docker restart`: indexed without a second event.
-- [ ] Directory created + populated in one go: not missed.
-- [ ] Tests for both.
+### Step 3 — startup-window gaps: DONE (0.1.250–0.251)
+- [x] Write during `docker restart`: indexed without a second event — live,
+      Tower `/api/restart`, write at +0.43 s, indexed 0.8 s after "daemon started",
+      peer +0.1 s after Tower (kick fix `bab7df4`).
+- [x] Directory created + populated in one go: not missed (live dir+4 files in
+      0.45 s → Tower 1.5 s, NAS-02 8.0 s, no walk; unit test, no walk).
+- [x] Tests for both: `TestBootOrderInstallsWatchersBeforeTheFirstPass`,
+      `TestWriteDuringFirstPassIsIndexedByTheWatcher`,
+      `TestDirectoryCreatedAndPopulatedInOneGoIsNotMissed`,
+      `TestScanAllKicksWhenItAppliesChanges`.
 
 ### Step 4: performance (after watcher is primary)
 - [ ] Capture `/api/debug/profile?seconds=30` during a walk.
