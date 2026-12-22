@@ -183,6 +183,7 @@ the 60 s idle TTL has closed the handle (testing tool only).
 | `9acfedb` | 0.1.261 | **Full walk is a daily backstop; lost watch events counted and caught up** — `scan.full_interval`/`full_max` defaults 3m/15m → 24h/24h; watcher counts fsnotify overflow (1) and dropped batches (paths) into `watcher_missed` (`/api/status` field + `crosssync_folder_watcher_missed_total` metric) and signals `Lost()`; the folder consumer runs one full catch-up pass. Tests `TestWatcherCountsDroppedBatch`, `TestWatcherCountsOverflow`, `TestLostWatchEventTriggersAFullCatchUpPass`. |
 | `218b35c` | 0.1.263 | **Hygiene fixes** — conflict copies counted as files only (`type IN (0,2)`; a conflict dir no longer counts); `CheckDrift` applies the include (whitelist) gate like the scanner; a file that fails to hash (unreadable / I/O error) is logged — first five per pass with path + error, then a count (`Scanner.SetLogf` → `n.Logf`). Live: the log named the unreadable `.BvMUBI` partial (`permission denied`; daemon is uid 99, the file root:root 0600). Tests `TestStatsConflictCountsFilesOnly`, `TestDriftCheckAppliesTheIncludeGate`, `TestHashFailureIsLogged` (non-root unix). |
 | `f40bf84` | 0.1.265 | **Paused folders out of the 5 s pending refresher** — `Node.RefreshPendingStats` skips paused folders (a paused folder's pending lists are read by no round; after a restart the build is an `Ix.ListAll` over 1.06M rows on the refresher — measured in the 0.1.257 post-restart dumps). Test `TestRefreshPendingStatsSkipsPausedFolders` + `Engine.PendingRefreshedAt`. `watcher.addTree` moved to `walkfd` (measured neutral: install 2m8s → 2m8s; the cost is 108,450 `inotify_add_watch` calls). |
+| `6a77589` | 0.1.267 | **Pending rebuild skips the index walk with no peer view** — `rebuildPendingLocked` publishes the empty answer when `len(e.peers)==0` (a resumed folder before its first session, or any folder after a restart before any peer view arrives: no view → nothing can be pending). The first view (`SetPeerIndex`/`SetPeerIndexAppend`) marks everything pending and rebuilds. Test `TestPendingRebuildSkipsTheIndexWalkWithNoPeerViews`. |
 
 Supporting work already deployed (same arc): watcher `Change{Path,Removed}` with
 one-pass delete confirmation (15+ min → 21 s); `Stats()` cache (0.1.200); walk worker
@@ -387,11 +388,11 @@ for them), but the refresher itself is busy that long.
 
 ## 9. Current machine state (end of 2026-12-21)
 
-- **Tower** `192.168.18.36:55556`: **0.1.265**, container running, 8 GiB cap
+- **Tower** `192.168.18.36:55556`: **0.1.267**, container running, 8 GiB cap
   (`docker update`; host lacks swap limit support). TestSync 741 files, pending
   0/0, shared_peers 1; Assets **paused** (1,061,390 files; index schema 3).
   The `.BvMUBI` partial was removed by the operator.
-- **NAS-02** `100.87.122.41:55556`: **0.1.265**, TestSync 741, pending 0/0,
+- **NAS-02** `100.87.122.41:55556`: **0.1.267**, TestSync 741, pending 0/0,
   shared_peers 1; Assets paused (1,061,322). Never SSH into NAS-02 without
   explicit permission.
 - Both connected, TestSync shared both ways. CI green for
@@ -478,6 +479,11 @@ for them), but the refresher itself is busy that long.
       paused. Still open: a paused folder's counts now sit at their last
       values until a resume (the resume's round rebuilds them), and
       `JoinIdentical` inside a session round still scans the whole index.
+- [x] The pending rebuild after a restart walked the whole index even when no
+      peer had sent a view of the folder — fixed `6a77589` (0.1.267):
+      `rebuildPendingLocked` publishes the empty answer without the walk when
+      `len(e.peers)==0` (first view marks everything pending and rebuilds).
+      Test `TestPendingRebuildSkipsTheIndexWalkWithNoPeerViews`.
 - [x] Resume after a daemon restart: fixed `f17513b` (0.1.259) — the writer
       was the boot `CleanupStaleTemps` sweep (whole-tree walk under
       `f.mu.Lock`, paused folders included). Now 0.03 s to pass start after a
