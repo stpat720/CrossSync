@@ -307,6 +307,15 @@ type Engine struct {
 	// computation: off means every call walks the whole index.
 	incrementalPending bool
 	viewRev            int64
+	// JoinIdentical is a pure function of (index, peer views): it re-walks the
+	// WHOLE index (1.06M rows) on every round unless neither has moved since
+	// the last scan. Measured live: a round lands every ~70 s and each one paid
+	// that walk. joinSeq/joinRev are the inputs of the last scan; joinScans
+	// counts real scans (tests).
+	joinDone  bool
+	joinSeq   int64
+	joinRev   int64
+	joinScans int64
 	inflightRev        int64 // atomic; bumped by SetInFlight
 
 	// keptDirs remembers directory tombstones that could NOT be applied because
@@ -976,6 +985,7 @@ func (e *Engine) CleanupPeerIndex(peerID uint64) {
 func (e *Engine) SetPeerIndexAppend(peerID uint64, files []*index.FileInfo) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.viewRev++
 	view, ok := e.peers[peerID]
 	if !ok {
 		view = map[string]*index.FileInfo{}
@@ -1128,6 +1138,14 @@ func (e *Engine) JoinIdentical() (int, error) {
 	if len(e.peers) == 0 {
 		return 0, nil
 	}
+	// Same inputs as the last scan -> same answer (0). Skipping is not a
+	// heuristic: neither our index nor any peer view has moved since, and the
+	// join only rewrites vectors of entries that are byte-identical to a view
+	// entry, so a rescan would find nothing new.
+	if e.joinDone && e.joinSeq == e.Ix.MaxSeq() && e.joinRev == e.viewRev {
+		return 0, nil
+	}
+	e.joinScans++
 
 	// ONE streaming pass: the decision is made INSIDE the callback and only the
 	// entries that will be rewritten are kept. The old shape collected every
@@ -1196,11 +1214,15 @@ func (e *Engine) JoinIdentical() (int, error) {
 		return 0, err
 	}
 	if len(joined) == 0 {
+		e.joinDone, e.joinSeq, e.joinRev = true, e.Ix.MaxSeq(), e.viewRev
 		return 0, nil
 	}
 	if err := e.Ix.PutBatch(joined); err != nil {
 		return 0, err
 	}
+	// PutBatch moved the sequences: record the state AFTER the rewrite, so the
+	// next round's unchanged check sees the post-join index.
+	e.joinDone, e.joinSeq, e.joinRev = true, e.Ix.MaxSeq(), e.viewRev
 	return len(joined), nil
 }
 
